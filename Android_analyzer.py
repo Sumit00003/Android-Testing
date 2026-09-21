@@ -30,6 +30,7 @@ import datetime as dt
 import hashlib
 import math
 import re
+import base64
 import struct
 import subprocess
 import sys
@@ -40,12 +41,98 @@ from pathlib import Path
 import sqlite3
 import xml.etree.ElementTree as ET
 
+import logging
+import os
+
+# ===========================================================================
+# color helpers
+# ===========================================================================
+
+import os as _os
+import sys as _sys
+
+class C:
+    RESET  = "\033[0m"
+    BOLD   = "\033[1m"
+    DIM    = "\033[2m"
+    RED    = "\033[31m"
+    GREEN  = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE   = "\033[34m"
+    MAGENTA= "\033[35m"
+    CYAN   = "\033[36m"
+    WHITE  = "\033[37m"
+    GREY   = "\033[90m"
+    BRED   = "\033[91m"
+    BGREEN = "\033[92m"
+    BYELL  = "\033[93m"
+    BBLUE  = "\033[94m"
+    BMAG   = "\033[95m"
+    BCYAN  = "\033[96m"
+
+    @staticmethod
+    def _enable_windows_ansi():
+        if _os.name != "nt":
+            return
+        try:
+            import ctypes
+            k = ctypes.windll.kernel32
+            k.SetConsoleMode(k.GetStdHandle(-11), 7)
+        except Exception:
+            pass
+
+C._enable_windows_ansi()
+
+# disable colors if not a TTY (redirected to file) or NO_COLOR set
+if not _sys.stdout.isatty() or _os.environ.get("NO_COLOR"):
+    for _name in dir(C):
+        if _name.isupper():
+            setattr(C, _name, "")
+
+
+def cprint(msg, color="", bold=False):
+    prefix = (C.BOLD if bold else "") + color
+    print(f"{prefix}{msg}{C.RESET}" if prefix else msg)
+
+
+def infoo(msg):    cprint(f"[*] {msg}", C.CYAN)
+def ok(msg):      cprint(f"[+] {msg}", C.GREEN)
+def warn(msg):    cprint(f"[!] {msg}", C.YELLOW)
+def err(msg):     cprint(f"[-] {msg}", C.RED)
+def hdr(msg):     cprint(msg, C.BMAG, bold=True)
+def sub(msg):     cprint(msg, C.BBLUE, bold=True)
+
+# --- silence androguard / loguru noise ---
+os.environ["ANDROGUARD_LOG_LEVEL"] = "ERROR"
+os.environ["LOGURU_LEVEL"] = "ERROR"
+
+logging.getLogger("androguard").setLevel(logging.ERROR)
+logging.getLogger("androguard.core").setLevel(logging.ERROR)
+logging.getLogger("androguard.core.axml").setLevel(logging.ERROR)
+
+try:
+    from loguru import logger as _loguru_logger
+    _loguru_logger.remove()          # kill all loguru handlers entirely
+    _loguru_logger.add(
+        lambda msg: None,            # swallow everything
+        level="CRITICAL",
+    )
+except Exception:
+    pass
+
 try:
     from androguard.core.apk import APK
     from androguard.core.dex import DEX
 except ImportError:
     print("[-] androguard is required:  pip install androguard")
     sys.exit(1)
+
+# androguard exposes its own logger in some versions
+try:
+    from androguard.core import log as _ag_log
+    _ag_log.setLevel(logging.ERROR)
+except Exception:
+    pass
 
 
 # ===========================================================================
@@ -349,13 +436,38 @@ def analyze_manifest(apk):
     info["backup_rules_detail"] = parse_backup_rules(apk, app)
 
     # tapjacking / task hijack findings
-    for name, touches, task_aff, launch_mode, allow_rep in activities_detail:
-        if not touches and any(p in requested for p in
-                               ("android.permission.SYSTEM_ALERT_WINDOW",)):
-            findings.append(("LOW", "Activity without filterTouchesWhenObscured",
-                             name))
-        if (launch_mode in ("singleTask", "singleInstance")
-                or allow_rep) and task_aff and task_aff != info["package"]:
+        # ---- tapjacking analysis ----
+    protected, unprotected = [], []
+    for name, touches, _, _, _ in activities_detail:
+        (protected if touches else unprotected).append(name)
+
+    info["tapjacking"] = {
+        "activities_total": len(activities_detail),
+        "activities_protected": protected,
+        "activities_unprotected": unprotected,
+    }
+
+    overlay_risk = (
+        "android.permission.SYSTEM_ALERT_WINDOW" in requested
+        or "android.permission.BIND_ACCESSIBILITY_SERVICE" in requested
+    )
+    if unprotected and overlay_risk:
+        findings.append(("MEDIUM",
+                         f"{len(unprotected)} activity/activities without "
+                         "filterTouchesWhenObscured (app draws overlays)",
+                         ", ".join(unprotected[:3])
+                         + (" ..." if len(unprotected) > 3 else "")))
+    elif unprotected:
+        findings.append(("LOW",
+                         f"{len(unprotected)} activity/activities without "
+                         "filterTouchesWhenObscured",
+                         ", ".join(unprotected[:3])
+                         + (" ..." if len(unprotected) > 3 else "")))
+
+    # ---- task hijack (StrandHogg) still handled per activity ----
+    for name, _, task_aff, launch_mode, allow_rep in activities_detail:
+        if (launch_mode in ("singleTask", "singleInstance") or allow_rep) \
+                and task_aff and task_aff != info["package"]:
             findings.append(("MEDIUM", "Potential task hijack (StrandHogg)",
                              name))
 
@@ -368,7 +480,8 @@ def analyze_manifest(apk):
 
 def collect_dex(apk):
     strings, classes = set(), set()
-    for dex_bytes in apk.get_all_dex():
+    dex_list = list(apk.get_all_dex())          # <-- materialize once
+    for dex_bytes in dex_list:
         try:
             d = DEX(dex_bytes)
         except Exception as e:
@@ -378,8 +491,7 @@ def collect_dex(apk):
             strings.add(str(s))
         for c in d.get_classes():
             classes.add(c.get_name())
-    return strings, classes
-
+    return strings, classes, dex_list           # <-- return it
 
 TEXT_EXTS = {".json", ".xml", ".properties", ".txt", ".yml", ".yaml",
              ".pem", ".key", ".cfg", ".conf", ".ini", ".env"}
@@ -467,7 +579,64 @@ CODE_PATTERNS = {
     "External prefs / token spill": [
         "getExternalFilesDir", "getExternalCacheDir",
     ],
+    "Screen capture protection": [
+        "FLAG_SECURE",
+        "setRecentsScreenshotEnabled",
+    ],
+    "Tapjacking protection": [
+        "setFilterTouchesWhenObscured",
+        "filterTouchesWhenObscured",
+    ],
 }
+
+# --------------------------------------------------------------------------
+# Screen-capture / recents-blur / tapjacking feature detection
+# --------------------------------------------------------------------------
+
+SECURE_UI_NEEDLES = {
+    "FLAG_SECURE (screenshot / recents block)": [
+        "FLAG_SECURE",
+        "LayoutParams;->FLAG_SECURE",
+        "addFlags",
+    ],
+    "Recents screenshot block": [
+        "setRecentsScreenshotEnabled",
+        "setRecentsScreenshotEnabledZ",
+        "setExcludeFromRecents",
+    ],
+    "Tapjacking protection (filterTouchesWhenObscured)": [
+        "setFilterTouchesWhenObscured",
+        "filterTouchesWhenObscured",
+        "OnFilterTouchEventListener",
+        "setOnFilterTouchEventListener",
+    ],
+    "Content blur / blur-behind": [
+        "ContentBlur", "contentBlur",
+        "setBlurBehindRadius", "blurBehind", "BlurBehind",
+        "BLUR_BEHIND", "setBackgroundBlurRadius",
+    ],
+    "Overlay / lock-task / secure-window": [
+        "setHideOverlayWindows",
+        "HIDE_OVERLAY_WINDOWS",
+        "startLockTask",
+        "setShowWhenLocked",
+    ],
+}
+
+
+def detect_security_ui_features(strings):
+    lowered = [(s, s.lower()) for s in strings]
+    features = {}
+    for label, needles in SECURE_UI_NEEDLES.items():
+        hits = []
+        for needle in needles:
+            nl = needle.lower()
+            for orig, lo in lowered:
+                if nl in lo:
+                    hits.append((needle, orig[:160]))
+                    break
+        features[label] = hits
+    return features
 
 
 def detect_code_patterns(strings):
@@ -511,7 +680,7 @@ PACKER_SO = [
 ]
 
 
-def detect_packer(apk, classes, strings):
+def detect_packer(apk, classes, strings, dex_list):
     evidence = []
     family_scores = Counter()
 
@@ -556,7 +725,7 @@ def detect_packer(apk, classes, strings):
                     family_scores[family] += 1
                     break
 
-    dex_count = len(apk.get_all_dex() or [])
+    dex_count = len(list(apk.get_all_dex() or []))
     if dex_count <= 1 and len(classes) > 5000:
         family_scores["Only 1 DEX, many classes (hint)"] += 1
 
@@ -1042,17 +1211,55 @@ EXIT_REASON_RE = re.compile(
 # ===========================================================================
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(?i)(token|password|passwd|pwd|secret|api[_-]?key|apikey|auth|"
-    r"session|jwt|bearer|oauth|refresh|credential|pin|passcode|"
-    r"private[_-]?key|access[_-]?key|client[_-]?secret|firebase|"
-    r"google[_-]?api|aws|stripe|encryption[_-]?key|salt|\biv\b|"
-    r"user(name)?|email|phone|msisdn|latitude|longitude|imei|imsi|"
-    r"android[_-]?id|device[_-]?id|gps)")
+    r"(?i)(?:"
+    r"\b(?:token|password|passwd|pwd|secret|apikey|auth|session|jwt|bearer|"
+    r"oauth|refresh|credential|credentials|pin|passcode|salt|iv|"
+    r"user|username|email|phone|msisdn|latitude|longitude|imei|imsi|gps|"
+    r"login|signin|hash|certificate|base64|basic)\b"
+    r"|api[_-]?key|private[_-]?key|access[_-]?key|client[_-]?(?:id|secret)|"
+    r"google[_-]?api|android[_-]?id|device[_-]?id|master[_-]?key|"
+    r"db[_-]?pass|database[_-]?password|"
+    r"encryption[_-]?key|iv[_-]?key|token\w*key|shared\w*key|user\w*id"
+    r")"
+)
+
+# Generic key=value / <key>value</key> style — used for raw text dumps
+KV_PATTERNS = [
+    re.compile(r"(?i)([A-Za-z_][\w\.\-]{1,40})\s*[:=]\s*([A-Za-z0-9_\-\./+=:]{6,80})"),
+    re.compile(r"(?i)<([A-Za-z_][\w\.\-]{1,40})>\s*([A-Za-z0-9_\-\./+=:]{6,80})\s*</"),
+    re.compile(r'"([A-Za-z_][\w\.\-]{1,40})"\s*:\s*"([^"]{6,120})"'),
+]
+
+# value looks "secret-ish"?  (T231347TGF, aB3xY9..., AKIA..., AIza..., JWT, base64-ish)
+SECRET_VALUE_RE = re.compile(
+    r"(?i)^(?:"
+    r"[A-Z]{1,6}\d{4,}[A-Z]{2,}"                 # T231347TGF
+    r"|[A-Z0-9]{8,60}"                            # all caps + digits
+    r"|[a-z0-9]{12,60}"                           # lower alnum
+    r"|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"  # JWT
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z\-_]{35}"
+    r"|xox[baprs]-[A-Za-z0-9\-]{10,}"
+    r"|ghp_[A-Za-z0-9]{30,}"
+    r"|sk_live_[A-Za-z0-9]{20,}"
+    r"|[A-Za-z0-9+/]{8,}={0,2}"                   # base64 (min 8, so cGFzc0A= works)
+    r")$"
+)
+
+# paths / internal locations we care about
+PATH_IN_TEXT_RE = re.compile(
+    r"(?i)(?:"
+    r"/(?:data|sdcard|storage|system|vendor|etc|root|tmp|mnt|proc)/[\w\./\-]+"
+    r"|[A-Za-z]:\\[\w\\.\-]+"              # Windows paths (in logs rarely)
+    r"|content://[\w\./\-]+"
+    r"|file://[\w\./\-]+"
+    r"|package:[\w\.]+"
+    r")"
 )
 
 INTERESTING_DATA_FILES = re.compile(
     r"(?i)\.(xml|json|txt|cfg|conf|ini|db|sqlite|sqlite3|pem|key|"
-    r"crt|p12|jks|keystore|log)$"
+    r"crt|p12|jks|keystore|log|dat|bin|props|properties|env|yml|yaml)$"
 )
 
 MAX_PULL_BYTES = 4 * 1024 * 1024  # skip files > 4 MB
@@ -1097,25 +1304,33 @@ def _pull_one(serial, pkg, remote, local, mode):
 
 
 def pull_app_data(serial, pkg, dest_dir):
-    """Copy /data/data/<pkg>/{shared_prefs,databases,files,cache} to disk."""
     dest_root = Path(dest_dir) / pkg
     dest_root.mkdir(parents=True, exist_ok=True)
 
     mode = _pull_data_probe(serial, pkg)
     if mode is None:
         return {"ok": False, "reason": "not debuggable and no root",
-                "mode": None, "root": dest_root, "files": []}
+                "mode": None, "root": dest_root, "files": [],
+                "serial": serial, "pkg": pkg}
 
     remote_files = _list_data_files(serial, pkg, mode)
     pulled = []
     for remote in remote_files:
         rel = remote.replace(f"/data/data/{pkg}/", "", 1)
         local = dest_root / rel
-        if _pull_one(serial, pkg, remote, local, mode):
+        # Try normal pull first
+        if not _pull_one(serial, pkg, remote, local, mode):
+            # Fallback: raw exec-out cat (handles some odd encodings)
+            raw = _adb_cat(serial, pkg, remote, mode)
+            if raw:
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(raw)
+        if local.exists():
             pulled.append(local)
 
     return {"ok": True, "reason": None, "mode": mode,
-            "root": dest_root, "files": pulled}
+            "root": dest_root, "files": pulled,
+            "serial": serial, "pkg": pkg}
 
 
 def _analyze_shared_pref(xml_path):
@@ -1151,9 +1366,110 @@ def _analyze_shared_pref(xml_path):
 
     return out
 
+# key + 1-3 non-printable (length-prefix) bytes + value  ->  protobuf / msgpack style
+BINARY_KV_RE = re.compile(
+    rb"([A-Za-z_][A-Za-z0-9_\.\-]{2,40})"
+    rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x80-\xff]{1,3}"
+    rb"([\x20-\x7e]{4,200})"
+)
 
-def _analyze_sqlite(db_path):
-    out = {"file": str(db_path), "tables": [], "sensitive": [], "error": None}
+
+def _extract_binary_kv(raw_bytes, limit=500):
+    """Extract (key, value) pairs from protobuf/msgpack-like binary blobs."""
+    pairs, seen = [], set()
+
+    for m in BINARY_KV_RE.finditer(raw_bytes):
+        k = m.group(1).decode("ascii", "ignore")
+        v = m.group(2).decode("ascii", "ignore")
+        if (k, v) in seen:
+            continue
+        seen.add((k, v))
+        pairs.append((k, v))
+        if len(pairs) >= limit:
+            return pairs
+
+    # Fallback: pair consecutive printable runs (binary blobs without
+    # length prefixes still yield readable key/value neighbours).
+    runs = extract_strings(raw_bytes, 3)
+    for i in range(len(runs) - 1):
+        k, v = runs[i].strip(), runs[i + 1].strip()
+        if not (2 <= len(k) <= 60 and 3 <= len(v) <= 300):
+            continue
+        if (k, v) in seen:
+            continue
+        seen.add((k, v))
+        pairs.append((k, v))
+        if len(pairs) >= limit:
+            break
+    return pairs
+
+
+def _try_b64_decode(s):
+    """If s is printable base64, return decoded UTF-8 text, else None."""
+    if not s or len(s) < 4:
+        return None
+    s = s.strip()
+    pad = (-len(s)) % 4
+    try:
+        d = base64.b64decode(s + "=" * pad, validate=True)
+    except Exception:
+        return None
+    if len(d) < 2:
+        return None
+    try:
+        text = d.decode("utf-8")
+    except Exception:
+        return None
+    if all(32 <= ord(c) < 127 or c in "\r\n\t" for c in text):
+        return text
+    return None
+
+def _grep_secrets_and_paths(text, raw_bytes=None, limit=200):
+    """Scan text AND raw bytes for key=value secrets and paths."""
+    secrets, paths, seen = [], [], set()
+
+    def _add_secret(k, v):
+        decoded = _try_b64_decode(v)
+        entry = (k, v[:160])
+        if decoded and decoded != v:
+            entry = (k, f"{v[:120]}  (b64-> {decoded[:120]})")
+        if entry not in seen:
+            seen.add(entry)
+            secrets.append(entry)
+
+    for ln in text.splitlines()[:5000]:
+        ln = ln.strip()
+        if not ln or len(ln) > 800:
+            continue
+        for rx in KV_PATTERNS:
+            for k, v in rx.findall(ln):
+                if SENSITIVE_KEY_RE.search(k) or SECRET_VALUE_RE.match(v):
+                    _add_secret(k, v)
+        for m in PATH_IN_TEXT_RE.finditer(ln):
+            p = m.group(0)
+            if len(p) > 4 and p not in paths:
+                paths.append(p)
+
+    if raw_bytes:
+        # 1) structural key/value extraction (protobuf / msgpack)
+        for k, v in _extract_binary_kv(raw_bytes):
+            if (SENSITIVE_KEY_RE.search(k)
+                    or SECRET_VALUE_RE.match(v.strip())
+                    or re.search(r"eyJ[A-Za-z0-9_\-]{10,}\.", v)):
+                _add_secret(k, v)
+        # 2) paths inside printable runs of the binary blob
+        for s in extract_strings(raw_bytes, 6):
+            for m in PATH_IN_TEXT_RE.finditer(s):
+                p = m.group(0)
+                if len(p) > 4 and p not in paths:
+                    paths.append(p)
+
+    return secrets[:limit], paths[:limit]
+
+
+def _analyze_sqlite(db_path, dump_dir):
+    out = {"file": str(db_path), "tables": [], "sensitive": [],
+           "paths": [], "dump_file": None, "error": None}
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         cur = con.cursor()
@@ -1170,56 +1486,105 @@ def _analyze_sqlite(db_path):
                 for c, v in zip(cols, row):
                     if v is None:
                         continue
-                    if isinstance(v, bytes):
-                        s = v.decode("utf-8", "ignore")
-                    else:
-                        s = str(v)
+                    s = v.decode("utf-8", "ignore") if isinstance(v, bytes) else str(v)
                     if not s:
                         continue
-                    if (SENSITIVE_KEY_RE.search(c)
-                            or SENSITIVE_KEY_RE.search(s[:200])
+                    if (SENSITIVE_KEY_RE.search(c) or SENSITIVE_KEY_RE.search(s[:200])
+                            or SECRET_VALUE_RE.match(s.strip())
                             or re.search(r"\beyJ[A-Za-z0-9_-]{10,}\.", s)):
-                        out["sensitive"].append((t, c, s[:160]))
-            out["sensitive"] = out["sensitive"][:50]
+                        out["sensitive"].append((t, c, s[:200]))
+                    for m in PATH_IN_TEXT_RE.finditer(s):
+                        out["paths"].append(m.group(0))
+        out["sensitive"] = out["sensitive"][:80]
+        out["paths"] = list(dict.fromkeys(out["paths"]))[:80]
         con.close()
     except Exception as e:
         out["error"] = str(e)
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        dump = dump_dir / (db_path.name + ".raw.txt")
+        try:
+            raw = db_path.read_bytes()
+            printable = "\n".join(extract_strings(raw, 5))
+            full = raw.decode("utf-8", "ignore") + "\n" + printable
+            dump.write_text(full, encoding="utf-8", errors="ignore")
+            out["dump_file"] = str(dump)
+            secrets, paths = _grep_secrets_and_paths(full, raw_bytes=raw)
+            out["sensitive"] = [(db_path.name, "raw", f"{k} = {v}")
+                                for k, v in secrets]
+            out["paths"] = list(paths or [])
+        except Exception as e2:
+            out["error"] = f"{e}; dump failed: {e2}"
+            out["paths"] = []              # <-- never leave this as None
+
+    # belt-and-braces
+    if not isinstance(out.get("paths"), list):
+        out["paths"] = []
+    if not isinstance(out.get("sensitive"), list):
+        out["sensitive"] = []
     return out
 
 
-def _analyze_free_file(path):
+def _analyze_free_file(path, dump_dir):
     out = {"file": str(path), "size": path.stat().st_size,
-           "hits": [], "is_sqlite": False, "error": None}
+           "hits": [], "paths": [], "is_sqlite": False,
+           "dump_file": None, "error": None}
     try:
-        head = path.read_bytes()[:16]
-        if head.startswith(b"SQLite format 3\x00"):
+        raw = path.read_bytes()
+        if raw[:16].startswith(b"SQLite format 3\x00"):
             out["is_sqlite"] = True
             return out
-        text = path.read_text(encoding="utf-8", errors="ignore")
+
+        text = raw.decode("utf-8", errors="ignore")
+        printable_ratio = (sum(c.isprintable() or c in "\r\n\t"
+                               for c in text[:2000])
+                           / max(1, min(2000, len(text))))
+        if printable_ratio < 0.7 or "\x00" in text[:512]:
+            extra = "\n".join(extract_strings(raw, 5))
+            text = text + "\n" + extra
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            dump = dump_dir / (path.name + ".raw.txt")
+            dump.write_text(text, encoding="utf-8", errors="ignore")
+            out["dump_file"] = str(dump)
+
+        secrets, paths = _grep_secrets_and_paths(text, raw_bytes=raw)
+        out["hits"] = [f"{k} = {v}" for k, v in secrets][:60]
+
+        for line in text.splitlines()[:3000]:
+            if SENSITIVE_KEY_RE.search(line[:200]):
+                entry = line.strip()[:200]
+                if entry not in out["hits"]:
+                    out["hits"].append(entry)
+
+        out["hits"] = list(dict.fromkeys(out["hits"]))[:80]
+        out["paths"] = list(paths or [])
     except Exception as e:
         out["error"] = str(e)
-        return out
+        out["paths"] = []                  # <-- guarantee list
 
-    for line in text.splitlines()[:2000]:
-        if SENSITIVE_KEY_RE.search(line[:200]):
-            out["hits"].append(line.strip()[:200])
-    out["hits"] = out["hits"][:20]
+    if not isinstance(out.get("paths"), list):
+        out["paths"] = []
+    if not isinstance(out.get("hits"), list):
+        out["hits"] = []
     return out
 
 
 def analyze_local_storage(pulled):
-    """Turn pulled file list into a structured report blob."""
     result = {
         "mode": pulled["mode"],
         "root": str(pulled["root"]) if pulled.get("root") else None,
         "shared_prefs": [],
         "databases": [],
         "other_files": [],
+        "dump_dir": None,
+        "all_paths": [],
         "summary": Counter(),
     }
     if not pulled.get("ok"):
         result["error"] = pulled.get("reason")
         return result
+
+    dump_dir = Path(pulled["root"]).parent / "_dumps"
+    result["dump_dir"] = str(dump_dir)
 
     for f in pulled["files"]:
         rel = f.relative_to(pulled["root"])
@@ -1230,14 +1595,36 @@ def analyze_local_storage(pulled):
             result["shared_prefs"].append(_analyze_shared_pref(f))
 
         elif top == "databases" or f.suffix in (".db", ".sqlite", ".sqlite3"):
-            result["databases"].append(_analyze_sqlite(f))
+            result["databases"].append(_analyze_sqlite(f, dump_dir))
 
         elif top in ("files", "cache", "no_backup") and INTERESTING_DATA_FILES.search(f.name):
-            info = _analyze_free_file(f)
+            info = _analyze_free_file(f, dump_dir)
             if info["is_sqlite"]:
-                result["databases"].append(_analyze_sqlite(f))
+                result["databases"].append(_analyze_sqlite(f, dump_dir))
             else:
                 result["other_files"].append(info)
+
+    def _as_path_list(container):
+        """Return a list of path strings from a dict entry, tolerating None/garbage."""
+        if not isinstance(container, dict):
+            return []
+        val = container.get("paths")
+        if val is None:
+            return []
+        if isinstance(val, (str, bytes)):
+            return [val]
+        try:
+            return [str(p) for p in val if p is not None]
+        except TypeError:
+            return []
+
+    # aggregate every path we saw
+    all_paths = set()
+    for db in result["databases"]:
+        all_paths.update(_as_path_list(db))
+    for f in result["other_files"]:
+        all_paths.update(_as_path_list(f))
+    result["all_paths"] = sorted(all_paths)
 
     for sp in result["shared_prefs"]:
         result["summary"]["shared_prefs_files"] += 1
@@ -1249,9 +1636,21 @@ def analyze_local_storage(pulled):
         result["summary"]["text_files"] += 1
         result["summary"]["file_hits"] += len(f.get("hits", []))
     result["summary"]["total_files_pulled"] = len(pulled["files"])
+    result["summary"]["dumps_written"] = sum(
+        1 for db in result["databases"] if db.get("dump_file"))
+    result["summary"]["paths_found"] = len(result["all_paths"])
 
     return result
 
+
+def _adb_cat(serial, pkg, remote_path, mode):
+    """Get raw bytes of a file from the device."""
+    if mode == "run-as":
+        cmd = adb_cmd(serial, "exec-out", f"run-as {pkg} cat {remote_path}")
+    else:
+        cmd = adb_cmd(serial, "exec-out", f"su -c 'cat {remote_path}'")
+    r = subprocess.run(cmd, capture_output=True)
+    return r.stdout if r.returncode == 0 else b""
 
 
 def adb_devices():
@@ -1489,6 +1888,33 @@ def build_report(apk_path, apk_sha, info, findings, exported,
         for p in paths:
             A([f"      path={p['path']} read={p['read']} write={p['write']}"])
 
+
+        A(h2("A. TAPJACKING / OVERLAY PROTECTIONS"))
+    tj = info.get("tapjacking") or {}
+    A([f"  activities total                         : "
+       f"{tj.get('activities_total', 0)}",
+       f"  with filterTouchesWhenObscured=true      : "
+       f"{len(tj.get('activities_protected', []))}",
+       f"  WITHOUT filterTouchesWhenObscured        : "
+       f"{len(tj.get('activities_unprotected', []))}"])
+    for n in (tj.get("activities_unprotected") or [])[:20]:
+        A([f"      ! {n}"])
+
+    A(h2("A. CONTENT BLUR / SCREEN-CAPTURE PROTECTION (from DEX)"))
+    ui = info.get("security_ui") or {}
+    any_hit = False
+    for label, hits in ui.items():
+        if hits:
+            any_hit = True
+            A([f"  [{label}]"])
+            for needle, sample in hits[:3]:
+                A([f"      {needle}  ->  {sample}"])
+    if not any_hit:
+        A(["  (no FLAG_SECURE / setRecentsScreenshotEnabled /",
+           "   setFilterTouchesWhenObscured references found in DEX strings)",
+           "  -> app does NOT block screenshots / recents thumbnails,",
+           "  -> no code-level tapjacking protection detected."])
+
     # ---------- B. code patterns ----------
     A(h2("B. CODE PATTERN DETECTORS"))
     if not code_patterns:
@@ -1606,47 +2032,60 @@ def build_report(apk_path, apk_sha, info, findings, exported,
         A([f"  ... {len(xrefs) - 60} more"])
 
     # ---------- L. local storage ----------
-if storage is not None:
-    A(h2("L. LOCAL STORAGE (runtime data pulled from device)"))
-    if storage.get("error"):
-        A([f"  [!] Could not pull app data: {storage['error']}",
-           f"      (app is not debuggable and no root)"])
-    else:
-        A([f"  pull mode : {storage['mode']}",
-           f"  root      : {storage['root']}",
-           f"  summary   : {dict(storage['summary'])}"])
+    if storage is not None:
+        A(h2("L. LOCAL STORAGE"))
+        if storage.get("error"):
+            A([f"  [!] Could not pull app data: {storage['error']}"])
+        else:
+            A([f"  pull mode : {storage['mode']}",
+               f"  root      : {storage['root']}",
+               f"  dump dir  : {storage.get('dump_dir')}",
+               f"  summary   : {dict(storage['summary'])}"])
 
-        A(["", "  SharedPreferences:"])
-        if not storage["shared_prefs"]:
-            A(["    (none)"])
-        for sp in storage["shared_prefs"]:
-            A([f"    {sp['file']}"])
-            for name, tag, val in sp["entries"][:30]:
-                mark = "  *" if any(name == s[0] for s in sp["sensitive"]) else "   "
-                A([f"    {mark} {name} [{tag}] = {val[:120]}"])
-            if sp["sensitive"]:
-                A(["    SENSITIVE:"])
-                for name, tag, val in sp["sensitive"]:
-                    A([f"      -> {name} [{tag}] = {val[:160]}"])
+            if storage.get("all_paths"):
+                A(["", "  Interesting internal paths found:"])
+                for p in storage["all_paths"][:60]:
+                    A([f"    {p}"])
 
-        A(["", "  Databases:"])
-        if not storage["databases"]:
-            A(["    (none)"])
-        for db in storage["databases"]:
-            A([f"    {db['file']}",
-               f"      tables: {db['tables']}"])
-            if db.get("error"):
-                A([f"      error : {db['error']}"])
-            for t, c, v in db.get("sensitive", [])[:20]:
-                A([f"      SENSITIVE  {t}.{c} = {v[:160]}"])
+            A(["", "  SharedPreferences:"])
+            if not storage["shared_prefs"]:
+                A(["    (none)"])
+            for sp in storage["shared_prefs"]:
+                A([f"    {sp['file']}"])
+                for name, tag, val in sp["entries"][:30]:
+                    mark = " *" if any(name == s[0] for s in sp["sensitive"]) else "  "
+                    A([f"   {mark} {name} [{tag}] = {val[:120]}"])
+                if sp["sensitive"]:
+                    A(["    SENSITIVE:"])
+                    for name, tag, val in sp["sensitive"]:
+                        A([f"      -> {name} [{tag}] = {val[:160]}"])
 
-        A(["", "  Other files (files/, cache/, no_backup/):"])
-        if not storage["other_files"]:
-            A(["    (none)"])
-        for f in storage["other_files"]:
-            A([f"    {f['file']}  ({f['size']} bytes)"])
-            for h in f["hits"][:8]:
-                A([f"      {h}"])
+            A(["", "  Databases:"])
+            if not storage["databases"]:
+                A(["    (none)"])
+            for db in storage["databases"]:
+                A([f"    {db['file']}",
+                   f"      tables: {db['tables']}"])
+                if db.get("dump_file"):
+                    A([f"      dumped to: {db['dump_file']}"])
+                if db.get("error"):
+                    A([f"      error : {db['error']}"])
+                for t, c, v in db.get("sensitive", [])[:25]:
+                    A([f"      SECRET  {t}.{c} = {v[:160]}"])
+                if db.get("paths"):
+                    A([f"      paths : {db['paths'][:8]}"])
+
+            A(["", "  Other files (files/, cache/, no_backup/):"])
+            if not storage["other_files"]:
+                A(["    (none)"])
+            for f in storage["other_files"]:
+                A([f"    {f['file']}  ({f['size']} bytes)"])
+                if f.get("dump_file"):
+                    A([f"      dumped to: {f['dump_file']}"])
+                for h in f["hits"][:10]:
+                    A([f"      SECRET  {h}"])
+                if f.get("paths"):
+                    A([f"      paths : {f['paths'][:8]}"])
 
     # ---------- runtime ----------
     if runtime is not None:
@@ -1724,6 +2163,45 @@ def load_apk_auto(apk_arg, package, apks_dir):
     print("[-] Provide --apk or --package")
     sys.exit(1)
 
+def ensure_device(serial=None):
+    """Return a usable serial, or None if no device is connected."""
+    if serial:
+        # verify the given serial is actually online
+        for s, state in adb_devices():
+            if s == serial and state == "device":
+                return s
+        return None
+    devices = adb_devices()
+    for s, state in devices:
+        if state == "device":
+            return s
+    return None
+
+
+def install_apk_if_needed(serial, pkg, apk_path):
+    """Ensure pkg is installed on serial; install apk_path if not. Returns True/False."""
+    if is_installed(serial, pkg):
+        print(f"[+] {pkg} is already installed on {serial}")
+        return True
+
+    print(f"[*] {pkg} not installed — installing {apk_path} on {serial} ...")
+    r = adb_run(serial, "install", "-r", "-d", str(apk_path))
+    out = (r.stdout or "") + (r.stderr or "")
+
+    if "Success" in out:
+        print(f"[+] Installed {pkg}")
+        return True
+
+    # Some devices refuse `-d` (downgrade). Retry without it.
+    r = adb_run(serial, "install", "-r", str(apk_path))
+    out = (r.stdout or "") + (r.stderr or "")
+    if "Success" in out:
+        print(f"[+] Installed {pkg}")
+        return True
+
+    print(f"[-] Install failed:\n{out.strip()}")
+    return False
+
 
 def main():
     ap = argparse.ArgumentParser(description="Full Android static + runtime analyser")
@@ -1739,7 +2217,7 @@ def main():
     args = ap.parse_args()
 
     apk_path = load_apk_auto(args.apk, args.package, args.apks_dir)
-    print(f"[+] Analyzing {apk_path}")
+    ok(f"[+] Analyzing {apk_path}")
     apk_sha = sha256_file(apk_path)
 
     apk = APK(str(apk_path))
@@ -1747,81 +2225,109 @@ def main():
         print("[-] Not a valid APK")
         sys.exit(1)
 
-    print("[*] A. Manifest + resource XMLs...")
+    infoo("[*] A. Manifest + resource XMLs...")
     info, findings, exported = analyze_manifest(apk)
 
-    print("[*] Collecting DEX strings/classes...")
-    dex_strings, classes = collect_dex(apk)
+    #info["security_ui"] = detect_security_ui_features(dex_strings) \
+     #   if "dex_strings" in locals() else {}
+
+    infoo("[*] Collecting DEX strings/classes...")
+    dex_strings, classes, dex_list = collect_dex(apk)
     print(f"    {len(classes)} classes / {len(dex_strings)} strings")
 
-    print("[*] Collecting asset text blobs...")
+    info["security_ui"] = detect_security_ui_features(dex_strings)
+
+    infoo("[*] Collecting asset text blobs...")
     asset_strings = collect_asset_strings(apk)
     print(f"    {len(asset_strings)} lines")
 
-    print("[*] B. Code patterns...")
+    infoo("[*] B. Code patterns...")
     code_patterns = detect_code_patterns(dex_strings)
 
-    print("[*] C. Packer fingerprint...")
-    packer = detect_packer(apk, classes, dex_strings)
+    infoo("[*] C. Packer fingerprint...")
+    packer = detect_packer(apk, classes, dex_strings, dex_list)
 
-    print("[*] D. Certificates...")
+    infoo("[*] D. Certificates...")
     certs = analyze_certificates(apk)
 
-    print("[*] E. Native libraries...")
+    infoo("[*] E. Native libraries...")
     native_libs = analyze_native(apk)
 
-    print("[*] F. SDKs...")
+    infoo("[*] F. SDKs...")
     sdks = detect_sdks(classes)
 
-    print("[*] G. IoCs...")
+    infoo("[*] G. IoCs...")
     all_strings = dex_strings | asset_strings
     iocs = extract_iocs(all_strings)
 
-    print("[*] H. Entropy...")
+    infoo("[*] H. Entropy...")
     entropy_res = entropy_heuristics(dex_strings, apk.get_files())
     entropy_res["high_entropy_assets"] = entropy_of_assets(apk)
 
-    print("[*] I. Taint hints...")
+    infoo("[*] I. Taint hints...")
     taint = taint_hints(dex_strings)
 
-    print("[*] J. APK integrity...")
+    infoo("[*] J. APK integrity...")
     integrity = apk_integrity(apk_path)
 
-    print("[*] K. Xrefs...")
+    infoo("[*] K. Xrefs...")
     xrefs = cross_references(info, exported)
 
     runtime = None
     storage = None
-    logcat_path = None
+
     if args.run:
-        serial = require_device(args.serial)
+        # ---- 1. find a device ----
+        serial = ensure_device(args.serial)
+        if not serial:
+            warn("[-] No device/emulator connected (adb devices is empty).")
+            warn("    Start an emulator or plug in a device and retry.")
+            sys.exit(1)
+        print(f"[+] Using device: {serial}")
+
         pkg = info["package"]
-        if not is_installed(serial, pkg):
-            print(f"[-] {pkg} not installed on {serial}")
-            print(f"    Run: python aad_step2.py --push <apk>")
+
+        # ---- 2. make sure the APK is installed ----
+        if not install_apk_if_needed(serial, pkg, apk_path):
+            warn("[-] Cannot continue runtime/storage analysis without the app installed.")
             sys.exit(1)
 
-    print(f"[*] L. Pulling local storage from {pkg}...")
-    pulled = pull_app_data(serial, pkg, "runtime_data")
-    if pulled["ok"]:
-        print(f"    pulled {len(pulled['files'])} files "
-              f"(mode={pulled['mode']})")
-        storage = analyze_local_storage(pulled)
+        # ---- 3. pull local storage ----
+        ok(f"[*] L. Pulling local storage from {pkg}...")
+        pulled = pull_app_data(serial, pkg, "runtime_data")
+        if pulled["ok"]:
+            infoo(f"    pulled {len(pulled['files'])} files (mode={pulled['mode']})")
+            storage = analyze_local_storage(pulled)
+        else:
+            infoo(f"    [!] {pulled['reason']}")
+            err(f"    (app not debuggable and device not rooted — "
+                  f"cannot read /data/data/{pkg})")
+            storage = {"error": pulled["reason"], "summary": Counter()}
+
+        # ---- 4. runtime behaviour ----
+        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        logcat_path = Path(f"reports/{pkg}_runtime_{ts}.logcat.txt")
+        logcat_path.parent.mkdir(parents=True, exist_ok=True)
+        infoo(f"[*] Runtime analysis on {serial} (watching {args.watch}s)...")
+        runtime = run_runtime(serial, pkg, args.watch, logcat_path)
     else:
-        print(f"    [!] {pulled['reason']}")
-        storage = {"error": pulled["reason"], "summary": Counter()}
+        ok("[*] Skipping runtime + local storage "
+              "(pass --run to enable; requires a connected device)")
 
-    ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    logcat_path = Path(f"reports/{pkg}_runtime_{ts}.logcat.txt")
-    logcat_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"[*] Runtime analysis on {serial} (watching {args.watch}s)...")
-    runtime = run_runtime(serial, pkg, args.watch, logcat_path)
+    infoo("[*] Writing report...")
+    lines = build_report(apk_path, apk_sha, info, findings, exported,
+                         code_patterns, packer, certs, native_libs, sdks,
+                         iocs, entropy_res, taint, integrity, xrefs,
+                         runtime, storage)
 
-print("[*] Writing report...")
-lines = build_report(apk_path, apk_sha, info, findings, exported,
-                     code_patterns, packer, certs, native_libs, sdks,
-                     iocs, entropy_res, taint, integrity, xrefs,
-                     runtime, storage)
+    report_path = args.report
+    if not report_path:
+        ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+        report_path = f"reports/{info['package']}_{ts}.txt"
+    rp = Path(report_path)
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text("\n".join(lines), encoding="utf-8")
+    infoo(f"[+] Report written to {rp}")
 
 
 if __name__ == "__main__":
