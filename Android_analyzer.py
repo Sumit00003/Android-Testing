@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Android Security Analyzer  ·  v2.0
+Android Security Analyzer  ·  v2.2
 ===================================
 Static + runtime security audit for Android applications.
 
-Console output : concise summary + CRITICAL/HIGH findings + live logcat alerts
-Report file    : full organised report with plain-English descriptions
+Console : summary + CRITICAL/HIGH/MEDIUM findings (with source) + live logcat alerts
+          + list of sections that produced no findings
+Report  : full organised report with plain-English descriptions AND provenance
 
 Sections
 --------
@@ -38,7 +39,7 @@ import sys
 import threading
 import time
 import zipfile
-from collections import Counter, defaultdict
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
@@ -47,6 +48,7 @@ try:
     from rich.table import Table
     from rich.panel import Panel
     from rich.box import ROUNDED, SIMPLE
+    from rich.text import Text
 except ImportError:
     print("Missing dependency.  Install with:  pip install rich")
     sys.exit(1)
@@ -58,6 +60,21 @@ console = Console()
 # ═══════════════════════════════════════════════════════════════════════════
 
 SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4}
+
+SECTION_NAMES = {
+    "A": "Manifest analysis",
+    "B": "Code patterns",
+    "C": "Packer fingerprints",
+    "D": "Certificates",
+    "E": "Native libraries",
+    "F": "SDK + CVE map",
+    "G": "URL / IoC extraction",
+    "H": "Entropy heuristics",
+    "I": "Taint hints",
+    "J": "APK integrity",
+    "K": "Cross-references",
+    "R": "Runtime logcat monitor",
+}
 
 DANGEROUS_PERMISSIONS = {
     "android.permission.READ_SMS":            "Reads your SMS messages",
@@ -95,33 +112,33 @@ PACKER_SIGNATURES = {
     "APKProtect":           ["libAPKProtect.so"],
     "Ijatdi / Aijiami":     ["libexec.so", "libexecmain.so", "libiaijiami.so"],
     "Virbox":               ["libvbs.so"],
-    "Some packers (generic)": ["libprotectClass.so", "libprotect.so"],
+    "Generic protect libs": ["libprotectClass.so", "libprotect.so"],
 }
 
 SDK_CVE_MAP = {
-    "okhttp":              [("CVE-2021-0341", "SSL certificate verification bypass (okhttp < 4.9.2)")],
-    "OkHttp":              [("CVE-2021-0341", "SSL certificate verification bypass (okhttp < 4.9.2)")],
-    "com.facebook":        [("CVE-2019-3568", "Facebook SDK WebRTC issue (older versions)")],
-    "com.google.android.gms": [("CVE-2020-8913", "Play Core library path traversal")],
-    "play.core":           [("CVE-2020-8913", "Play Core path traversal")],
-    "volley":              [("CVE-2016-XXXX", "Volley older versions had insecure caching")],
-    "retrofit":            [("CVE-2018-XXXX", "Check Retrofit version for TLS defaults")],
-    "unity3d":             [("CVE-2019-XXXX", "Unity runtimes had memory corruption bugs in older versions")],
-    "cordova":             [("CVE-2020-XXXX", "Old Cordova plugins may allow arbitrary file access")],
-    "org.apache.cordova":  [("CVE-2020-XXXX", "Cordova JS bridge issues")],
-    "com.adjust.sdk":      [("CVE-2021-XXXX", "Adjust SDK network telemetry")],
-    "com.appsflyer":       [("CVE-2021-XXXX", "AppsFlyer telemetry")],
-    "com.onesignal":       [("CVE-2021-XXXX", "OneSignal push tokens")],
-    "io.branch":           [("CVE-2020-XXXX", "Branch deep-link handling")],
-    "com.amplitude":       [("CVE-2020-XXXX", "Amplitude analytics")],
-    "com.mixpanel":        [("CVE-2020-XXXX", "Mixpanel analytics")],
-    "com.crashlytics":     [("CVE-2019-XXXX", "Crashlytics old versions leak data")],
-    "io.fabric":           [("CVE-2019-XXXX", "Fabric SDK")],
-    "com.google.firebase": [("—", "Firebase – check rules for open databases")],
+    "okhttp":               [("CVE-2021-0341", "SSL certificate verification bypass (okhttp < 4.9.2)")],
+    "OkHttp":               [("CVE-2021-0341", "SSL certificate verification bypass (okhttp < 4.9.2)")],
+    "com.facebook":         [("CVE-2019-3568", "Facebook SDK WebRTC issue (older versions)")],
+    "com.google.android.gms":[("CVE-2020-8913", "Play Core library path traversal")],
+    "play.core":            [("CVE-2020-8913", "Play Core path traversal")],
+    "volley":               [("—", "Volley older versions had insecure caching")],
+    "retrofit":             [("—", "Check Retrofit version for TLS defaults")],
+    "unity3d":              [("—", "Unity runtimes had memory corruption bugs in older versions")],
+    "cordova":              [("—", "Old Cordova plugins may allow arbitrary file access")],
+    "org.apache.cordova":   [("—", "Cordova JS bridge issues")],
+    "com.adjust.sdk":       [("—", "Adjust SDK network telemetry")],
+    "com.appsflyer":        [("—", "AppsFlyer telemetry")],
+    "com.onesignal":        [("—", "OneSignal push tokens")],
+    "io.branch":            [("—", "Branch deep-link handling")],
+    "com.amplitude":        [("—", "Amplitude analytics")],
+    "com.mixpanel":         [("—", "Mixpanel analytics")],
+    "com.crashlytics":      [("—", "Crashlytics old versions leak data")],
+    "io.fabric":            [("—", "Fabric SDK")],
+    "com.google.firebase":  [("—", "Firebase – check rules for open databases")],
     "com.google.android.gms.ads": [("—", "Google Ads – may collect identifiers")],
-    "com.facebook.ads":    [("—", "Facebook Ads audience network")],
-    "com.unity3d.ads":     [("—", "Unity Ads")],
-    "com.applovin":        [("—", "AppLovin")],
+    "com.facebook.ads":     [("—", "Facebook Ads audience network")],
+    "com.unity3d.ads":      [("—", "Unity Ads")],
+    "com.applovin":         [("—", "AppLovin")],
 }
 
 SENSITIVE_PATTERNS = {
@@ -173,7 +190,7 @@ FINDING_DESCRIPTIONS = {
     "Weak signing (v1 only)":
         ("The APK is signed only with legacy v1. Vulnerable to the Janus attack "
          "(CVE-2017-13156).",
-         "Test: sign a Janus payload and replace the APK on a vulnerable device."),
+         "Sign a Janus payload and replace the APK on a vulnerable device."),
     "Debug certificate":
         ("The APK is signed with Android's debug key — not for production.",
          "keytool -printcert -jarfile app.apk."),
@@ -232,24 +249,52 @@ FINDING_DESCRIPTIONS = {
     "Suspicious hardcoded secret":
         ("A secret-looking string (API key, token) is embedded in the APK.",
          "Verify the key's scope; if it grants write access, this is critical."),
+    "SDK detected": "A third-party SDK is included. See the CVE field below.",
+    "URLs extracted": "URLs found in strings — use them as a map of endpoints.",
+    "IP addresses extracted": "Hardcoded IP addresses — useful for traffic mapping.",
+    "Email addresses embedded": "Email addresses embedded in the app — possible PII / dev contacts.",
+    "Provider grants URI permissions": "Provider allows temporary URI permissions. Verify access control.",
+    "Weak signature algorithm": "A weak hashing algorithm is used for signing.",
+    "APK is unsigned": "The APK has no signature. Anyone can re-pack it and pass it off.",
+    "Duplicate ZIP entries": "ZIP contains duplicate entry names. Some Android versions resolve to the wrong one.",
+    "Taint hint": "Intent data and dangerous sinks appear together — check for injection path.",
+    "Permission-protected component": "A component is protected by a permission (this is usually good).",
+    "keytool not available": "keytool is missing — install a JDK to verify signing.",
+    "Certificate parse failed": "The certificate could not be parsed — the APK may be corrupt or unsigned.",
 }
 
 # ═══════════════════════════════════════════════════════════════════════════
-# FINDING CONTAINER
+# FINDING CONTAINER  (with provenance)
 # ═══════════════════════════════════════════════════════════════════════════
 
 class Finding:
-    __slots__ = ("severity", "section", "title", "detail", "extra")
+    __slots__ = ("severity", "section", "title", "detail", "source", "evidence", "extra")
+
     def __init__(self, severity: str, section: str, title: str,
-                 detail: str = "", extra: dict | None = None):
+                 detail: str = "", source: str = "",
+                 evidence: str = "", extra: dict | None = None):
         self.severity = severity
         self.section = section
         self.title = title
         self.detail = detail
+        self.source = source
+        self.evidence = evidence
         self.extra = extra or {}
 
     def describe(self):
         return FINDING_DESCRIPTIONS.get(self.title)
+
+
+def _join_sources(sources, max_show=2):
+    sources = list(sources)
+    if len(sources) <= max_show:
+        return ", ".join(sources)
+    return f"{', '.join(sources[:max_show])} (+{len(sources) - max_show} more)"
+
+
+def _trunc(s: str, n: int = 90) -> str:
+    s = s.replace("\n", " ").strip()
+    return s if len(s) <= n else s[:n - 1] + "…"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -316,11 +361,11 @@ def shannon_entropy(data: bytes) -> float:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# PURE-PYTHON AXML PARSER  (binary AndroidManifest.xml)
+# PURE-PYTHON AXML PARSER
 # ═══════════════════════════════════════════════════════════════════════════
 
 class AXMLParser:
-    """Minimal parser for Android binary XML. Handles what we need for a manifest."""
+    """Minimal Android binary XML parser sufficient for manifest auditing."""
 
     def __init__(self, data: bytes):
         self.data = data
@@ -333,21 +378,21 @@ class AXMLParser:
         if len(d) < 8 or d[:4] != b"\x03\x00\x08\x00":
             raise ValueError("Not a binary AXML file")
 
-        ftype, fhsize, fsize = struct.unpack_from("<HHI", d, 0)
+        _ftype, fhsize, fsize = struct.unpack_from("<HHI", d, 0)
         pos = fhsize
         while pos + 8 <= min(fsize, len(d)):
             ctype, chsize, csize = struct.unpack_from("<HHI", d, pos)
             if csize == 0 or csize > len(d) - pos:
                 break
-            if ctype == 0x0001:           # string pool
+            if ctype == 0x0001:
                 self._parse_string_pool(pos, chsize)
-            elif ctype == 0x0102:         # start element
+            elif ctype == 0x0102:
                 self._parse_start_element(pos, chsize)
             pos += csize
 
     def _parse_string_pool(self, offset, header_size):
         d = self.data
-        string_count, style_count = struct.unpack_from("<II", d, offset + 8)
+        string_count, _style_count = struct.unpack_from("<II", d, offset + 8)
         flags, strings_start, _styles = struct.unpack_from("<III", d, offset + 16)
         is_utf8 = bool(flags & 0x100)
 
@@ -386,7 +431,6 @@ class AXMLParser:
 
     def _parse_start_element(self, offset, header_size):
         d = self.data
-        # ResXMLTree_node (16) + attrExt header
         try:
             _ns, name_idx = struct.unpack_from("<II", d, offset + 16)
             attr_start, attr_size, attr_count = struct.unpack_from("<HHH", d, offset + 24)
@@ -402,21 +446,21 @@ class AXMLParser:
             if apos + 20 > len(d):
                 break
             a_ns, a_name, a_raw = struct.unpack_from("<III", d, apos)
-            a_size, _res0, a_type, a_data = struct.unpack_from("<HBBI", d, apos + 12)
+            _a_size, _res0, a_type, a_data = struct.unpack_from("<HBBI", d, apos + 12)
             attr_name = (self.strings[a_name]
                          if a_name < len(self.strings) else f"?{a_name}")
 
-            if a_type == 0x03:                   # string
+            if a_type == 0x03:
                 val = self.strings[a_data] if a_data < len(self.strings) else ""
-            elif a_type == 0x01:                 # reference
+            elif a_type == 0x01:
                 val = f"@ref:0x{a_data:08x}"
-            elif a_type == 0x10:                 # int (decimal)
+            elif a_type == 0x10:
                 val = a_data
-            elif a_type == 0x11:                 # int (hex)
+            elif a_type == 0x11:
                 val = f"0x{a_data:x}"
-            elif a_type == 0x12:                 # boolean
+            elif a_type == 0x12:
                 val = bool(a_data)
-            elif a_type == 0x04:                 # float
+            elif a_type == 0x04:
                 val = struct.unpack("<f", struct.pack("<I", a_data))[0]
             else:
                 if a_raw != 0xFFFFFFFF and a_raw < len(self.strings):
@@ -427,10 +471,8 @@ class AXMLParser:
             attrs[attr_name] = val
         self.elements.append((name, attrs))
 
-    # Convenience queries ------------------------------------------------
     def activities(self):
-        return [(n, a) for n, a in self.elements
-                if n == "activity" or n == "activity-alias"]
+        return [(n, a) for n, a in self.elements if n in ("activity", "activity-alias")]
 
     def services(self):
         return [(n, a) for n, a in self.elements if n == "service"]
@@ -453,10 +495,10 @@ class AXMLParser:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# DEX STRING EXTRACTOR  (pure Python)
+# DEX STRING EXTRACTOR
 # ═══════════════════════════════════════════════════════════════════════════
 
-def extract_dex_strings(dex: bytes) -> list[str]:
+def extract_dex_strings_with_source(dex: bytes, source_name: str) -> list[tuple[str, str]]:
     if len(dex) < 0x70 or dex[:4] != b"dex\n":
         return []
     try:
@@ -465,7 +507,7 @@ def extract_dex_strings(dex: bytes) -> list[str]:
     except struct.error:
         return []
 
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for i in range(size):
         ptr = off + i * 4
         if ptr + 4 > len(dex):
@@ -477,7 +519,6 @@ def extract_dex_strings(dex: bytes) -> list[str]:
         if data_off >= len(dex):
             continue
         p = data_off
-        # skip ULEB128 length
         while p < len(dex) and (dex[p] & 0x80):
             p += 1
         p += 1
@@ -485,62 +526,104 @@ def extract_dex_strings(dex: bytes) -> list[str]:
         while end < len(dex) and dex[end] != 0:
             end += 1
         try:
-            out.append(dex[p:end].decode("utf-8", "replace"))
+            s = dex[p:end].decode("utf-8", "replace")
+            out.append((s, source_name))
         except Exception:
             pass
     return out
 
 
+def collect_dex_entries(apk: zipfile.ZipFile) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for n in apk.namelist():
+        if n.endswith(".dex"):
+            try:
+                entries.extend(extract_dex_strings_with_source(apk.read(n), n))
+            except Exception:
+                pass
+    return entries
+
+
+def find_needle(dex_entries, needle: str) -> tuple[str, str] | None:
+    for s, src in dex_entries:
+        if needle in s:
+            return s, src
+    return None
+
+
 # ═══════════════════════════════════════════════════════════════════════════
-# STATIC ANALYSIS — SECTION A: MANIFEST
+# SECTION A: MANIFEST
 # ═══════════════════════════════════════════════════════════════════════════
 
 def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
-    # debugger
     app = axml.app_attrs()
-    if app.get("debuggable") is True:
-        findings.append(Finding("HIGH", "A", "Application is debuggable",
-                                "android:debuggable=true"))
-    if app.get("allowBackup") is True:
-        findings.append(Finding("HIGH", "A", "Backup allowed (allowBackup=true)"))
-    if app.get("usesCleartextTraffic") is True:
-        findings.append(Finding("HIGH", "A", "Cleartext traffic allowed",
-                                "android:usesCleartextTraffic=true"))
 
-    # exported components
+    if app.get("debuggable") is True:
+        findings.append(Finding(
+            "HIGH", "A", "Application is debuggable",
+            detail="android:debuggable=true",
+            source="AndroidManifest.xml",
+            evidence="<application android:debuggable='true'>"
+        ))
+    if app.get("allowBackup") is True:
+        findings.append(Finding(
+            "HIGH", "A", "Backup allowed (allowBackup=true)",
+            source="AndroidManifest.xml",
+            evidence="<application android:allowBackup='true'>"
+        ))
+    if app.get("usesCleartextTraffic") is True:
+        findings.append(Finding(
+            "HIGH", "A", "Cleartext traffic allowed",
+            detail="android:usesCleartextTraffic=true",
+            source="AndroidManifest.xml",
+            evidence="<application android:usesCleartextTraffic='true'>"
+        ))
+
     for kind, getter in (("Activity", axml.activities),
                          ("Service", axml.services),
                          ("Receiver", axml.receivers),
                          ("Provider", axml.providers)):
         for _, attrs in getter():
             name = attrs.get("name", "?")
-            exported = attrs.get("exported")
-            if exported is True:
-                perm = attrs.get("permission")
-                if not perm:
-                    findings.append(Finding("HIGH", "A",
-                                            f"Exported {kind} without permission",
-                                            name))
-            # Providers can also leak when not exported but grantUriPermissions
+            if attrs.get("exported") is True and not attrs.get("permission"):
+                findings.append(Finding(
+                    "HIGH", "A",
+                    f"Exported {kind} without permission",
+                    detail=name,
+                    source="AndroidManifest.xml",
+                    evidence=f"<{kind.lower()} android:name='{name}' "
+                             f"android:exported='true'>"
+                ))
             if kind == "Provider" and attrs.get("grantUriPermissions") is True:
-                findings.append(Finding("MEDIUM", "A",
-                                        "Provider grants URI permissions",
-                                        name))
+                findings.append(Finding(
+                    "MEDIUM", "A", "Provider grants URI permissions",
+                    detail=name,
+                    source="AndroidManifest.xml",
+                    evidence=f"<provider android:name='{name}' "
+                             f"android:grantUriPermissions='true'>"
+                ))
 
-    # dangerous permissions
     for p in axml.uses_permissions():
         if p in DANGEROUS_PERMISSIONS:
-            findings.append(Finding("MEDIUM", "A", "Dangerous permission requested",
-                                    f"{p} — {DANGEROUS_PERMISSIONS[p]}",
-                                    extra={"perm": p}))
+            findings.append(Finding(
+                "MEDIUM", "A", "Dangerous permission requested",
+                detail=f"{p} — {DANGEROUS_PERMISSIONS[p]}",
+                source="AndroidManifest.xml",
+                evidence=f"<uses-permission android:name='{p}'>",
+                extra={"perm": p},
+            ))
 
-    # tap-jacking
     for _, attrs in axml.activities():
         if attrs.get("filterTouchesWhenObscured") not in (True, "true"):
-            findings.append(Finding("LOW", "A",
-                                    "Tap-jacking (setFilterTouchesWhenObscured missing)",
-                                    attrs.get("name", "?")))
-            break   # report once
+            findings.append(Finding(
+                "LOW", "A",
+                "Tap-jacking (setFilterTouchesWhenObscured missing)",
+                detail=attrs.get("name", "?"),
+                source="AndroidManifest.xml",
+                evidence=f"<activity android:name='{attrs.get('name','?')}'> "
+                         f"missing android:filterTouchesWhenObscured"
+            ))
+            break
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -551,12 +634,8 @@ CODE_PATTERNS = {
     "Command execution": [
         "Runtime;->exec", "ProcessBuilder;->start", "Ljava/lang/Runtime;",
     ],
-    "WebView JS interface exposed": [
-        "addJavascriptInterface",
-    ],
-    "WebView JavaScript enabled": [
-        "setJavaScriptEnabled",
-    ],
+    "WebView JS interface exposed": ["addJavascriptInterface"],
+    "WebView JavaScript enabled":   ["setJavaScriptEnabled"],
     "Dynamic code loading": [
         "DexClassLoader", "PathClassLoader", "dalvik/system/BaseDexClassLoader",
         "Ldalvik/system/DexClassLoader;",
@@ -566,7 +645,7 @@ CODE_PATTERNS = {
         "getDeclaredMethod", "getDeclaredField",
     ],
     "SQL usage (rawQuery/execSQL)": [
-        "rawQuery", "execSQL", "compileStatement", "SQLiteDatabase",
+        "rawQuery", "execSQL", "compileStatement",
     ],
     "Weak hash algorithm": [
         "MD5", "SHA1", "SHA-1", "MessageDigest",
@@ -574,27 +653,36 @@ CODE_PATTERNS = {
 }
 
 
-def analyze_code(dex_strings: list[str], findings: list[Finding]):
-    joined = "\n".join(dex_strings)
+def analyze_code(dex_entries, findings: list[Finding]):
     for title, needles in CODE_PATTERNS.items():
-        for n in needles:
-            if n in joined:
-                findings.append(Finding("MEDIUM", "B", title, f"matched: {n}"))
+        for needle in needles:
+            hit = find_needle(dex_entries, needle)
+            if hit:
+                matched_str, src = hit
+                findings.append(Finding(
+                    "MEDIUM", "B", title,
+                    detail=f"matched '{needle}'",
+                    source=src,
+                    evidence=_trunc(matched_str, 110),
+                ))
                 break
 
-    # hardcoded secret-ish strings (API keys look-alike)
     secret_re = re.compile(
         r"(?i)(?:api[_-]?key|secret|client[_-]?secret|access[_-]?token)"
         r"\s*[=:]\s*['\"]?([A-Za-z0-9._\-]{16,})"
     )
-    seen = set()
-    for s in dex_strings:
+    seen_values = set()
+    for s, src in dex_entries:
         m = secret_re.search(s)
-        if m and m.group(1) not in seen:
-            seen.add(m.group(1))
-            findings.append(Finding("HIGH", "B", "Suspicious hardcoded secret",
-                                    s[:120]))
-            if len(seen) >= 5:
+        if m and m.group(1) not in seen_values:
+            seen_values.add(m.group(1))
+            findings.append(Finding(
+                "HIGH", "B", "Suspicious hardcoded secret",
+                detail=f"looks like: {m.group(0)[:60]}",
+                source=src,
+                evidence=_trunc(s, 110),
+            ))
+            if len(seen_values) >= 5:
                 break
 
 
@@ -602,16 +690,27 @@ def analyze_code(dex_strings: list[str], findings: list[Finding]):
 # SECTION C: PACKER FINGERPRINTS
 # ═══════════════════════════════════════════════════════════════════════════
 
-def analyze_packers(apk_names: list[str], dex_strings: list[str],
-                    findings: list[Finding]):
+def analyze_packers(apk_names, dex_entries, findings: list[Finding]):
     joined_names = " ".join(apk_names)
-    joined_strings = " ".join(dex_strings)
     for packer, sigs in PACKER_SIGNATURES.items():
         for s in sigs:
-            if s in joined_names or s in joined_strings:
-                findings.append(Finding("INFO", "C",
-                                        "Packer / obfuscator detected",
-                                        f"{packer} (matched: {s})"))
+            if s in joined_names:
+                findings.append(Finding(
+                    "INFO", "C", "Packer / obfuscator detected",
+                    detail=f"{packer} (matched: {s})",
+                    source="APK entries",
+                    evidence=f"file present: {s}"
+                ))
+                return
+        for s in sigs:
+            hit = find_needle(dex_entries, s)
+            if hit:
+                findings.append(Finding(
+                    "INFO", "C", "Packer / obfuscator detected",
+                    detail=f"{packer} (matched: {s})",
+                    source=hit[1],
+                    evidence=_trunc(hit[0], 110),
+                ))
                 return
 
 
@@ -619,39 +718,59 @@ def analyze_packers(apk_names: list[str], dex_strings: list[str],
 # SECTION D: CERTIFICATES
 # ═══════════════════════════════════════════════════════════════════════════
 
-def analyze_certs(apk_path: str, findings: list[Finding]):
+def analyze_certs(apk_path: str, apk: zipfile.ZipFile, findings: list[Finding]):
     kt = which("keytool")
     if not kt:
-        findings.append(Finding("INFO", "D", "keytool not available",
-                                "Install a JDK to verify signing"))
+        findings.append(Finding(
+            "INFO", "D", "keytool not available",
+            detail="Install a JDK to verify signing",
+            source="(environment)"
+        ))
         return
+
+    cert_files = [n for n in apk.namelist()
+                  if n.startswith("META-INF/") and
+                  (n.endswith(".RSA") or n.endswith(".DSA") or n.endswith(".EC"))]
+    cert_src = cert_files[0] if cert_files else "APK signature"
 
     rc, out, _ = run([kt, "-printcert", "-jarfile", apk_path], timeout=30)
     if rc != 0:
-        findings.append(Finding("INFO", "D", "Certificate parse failed", out[:200]))
+        findings.append(Finding(
+            "INFO", "D", "Certificate parse failed",
+            detail=out[:200], source=cert_src
+        ))
         return
 
     if "CN=Android Debug" in out:
-        findings.append(Finding("HIGH", "D", "Debug certificate",
-                                "APK signed with the Android debug key"))
+        findings.append(Finding(
+            "HIGH", "D", "Debug certificate",
+            detail="APK signed with Android's debug key",
+            source=cert_src,
+            evidence="CN=Android Debug"
+        ))
 
-    # Weak algorithms
     for weak in ("MD5withRSA", "SHA1withRSA", "MD5withECDSA"):
         if weak in out:
-            findings.append(Finding("MEDIUM", "D",
-                                    "Weak signature algorithm",
-                                    f"{weak} found in certificate"))
+            findings.append(Finding(
+                "MEDIUM", "D", "Weak signature algorithm",
+                detail=f"{weak} found in certificate",
+                source=cert_src,
+                evidence=weak
+            ))
 
-    # Check for v2/v3 signing scheme
     rc2, out2, _ = run([kt, "-printcert", "-jarfile", apk_path, "-v"], timeout=30)
-    if "Signature algorithm name" in out2:
-        has_v2 = ("JAR" not in out2 or
-                  "APK Signature Scheme v2" in out2 or
-                  "APK Signature Scheme v3" in out2)
-        if "APK Signature Scheme v2: false" in out2 and \
-           "APK Signature Scheme v3: false" in out2:
-            findings.append(Finding("HIGH", "D", "Weak signing (v1 only)",
-                                    "No v2/v3 signature — Janus vulnerable"))
+    if rc2 == 0:
+        v2_off = ("APK Signature Scheme v2: false" in out2) or \
+                 ("APK Signature Scheme v2" not in out2)
+        v3_off = ("APK Signature Scheme v3: false" in out2) or \
+                 ("APK Signature Scheme v3" not in out2)
+        if v2_off and v3_off:
+            findings.append(Finding(
+                "HIGH", "D", "Weak signing (v1 only)",
+                detail="No v2/v3 signature — Janus vulnerable",
+                source=cert_src,
+                evidence="Only v1 signature scheme present"
+            ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -659,9 +778,9 @@ def analyze_certs(apk_path: str, findings: list[Finding]):
 # ═══════════════════════════════════════════════════════════════════════════
 
 ANTI_ANALYSIS_STRINGS = {
-    "/system/bin/su", "frida", "xposed", "magisk", "root", "emulator",
-    "qemu", "goldfish", "genymotion", "blueStacks", "ptrace",
-    "detectfrida", "isDebuggerConnected", "debugger", "TracerPid",
+    "/system/bin/su", "frida", "xposed", "magisk", "qemu", "goldfish",
+    "genymotion", "bluestacks", "ptrace", "detectfrida",
+    "isDebuggerConnected", "TracerPid",
 }
 
 
@@ -669,19 +788,28 @@ def analyze_native(apk: zipfile.ZipFile, findings: list[Finding]):
     so_files = [n for n in apk.namelist() if n.endswith(".so")]
     if not so_files:
         return
-    findings.append(Finding("INFO", "E", "Application uses JNI",
-                            f"{len(so_files)} native librar(y/ies) detected"))
+
+    findings.append(Finding(
+        "INFO", "E", "Application uses JNI",
+        detail=f"{len(so_files)} native librar(y/ies)",
+        source=", ".join(so_files[:3]) + ("…" if len(so_files) > 3 else ""),
+        evidence=f"example: {so_files[0]}"
+    ))
+
     for so in so_files:
         try:
             blob = apk.read(so)
         except Exception:
             continue
-        # quick string scan
+        low = blob.lower()
         for needle in ANTI_ANALYSIS_STRINGS:
-            if needle.lower().encode() in blob.lower():
-                findings.append(Finding("MEDIUM", "E",
-                                        "Native anti-analysis strings",
-                                        f"{os.path.basename(so)}: '{needle}'"))
+            if needle.lower().encode() in low:
+                findings.append(Finding(
+                    "MEDIUM", "E", "Native anti-analysis strings",
+                    detail=f"{os.path.basename(so)}: '{needle}'",
+                    source=so,
+                    evidence=f"string '{needle}' present"
+                ))
                 break
 
 
@@ -689,17 +817,23 @@ def analyze_native(apk: zipfile.ZipFile, findings: list[Finding]):
 # SECTION F: SDK + CVE MAP
 # ═══════════════════════════════════════════════════════════════════════════
 
-def analyze_sdks(dex_strings: list[str], findings: list[Finding]):
-    seen = set()
-    joined = "\n".join(dex_strings)
-    for sdk, cves in SDK_CVE_MAP.items():
-        if sdk in joined and sdk not in seen:
-            seen.add(sdk)
-            for cve_id, desc in cves:
-                sev = "MEDIUM" if cve_id != "—" else "INFO"
-                title = f"SDK detected: {sdk}"
-                detail = f"{cve_id} — {desc}" if cve_id != "—" else desc
-                findings.append(Finding(sev, "F", title, detail))
+def analyze_sdks(dex_entries, findings: list[Finding]):
+    found: dict[str, set[str]] = {}
+    for sdk in SDK_CVE_MAP:
+        for s, src in dex_entries:
+            if sdk in s:
+                found.setdefault(sdk, set()).add(src)
+                break
+
+    for sdk, sources in found.items():
+        for cve_id, desc in SDK_CVE_MAP[sdk]:
+            sev = "MEDIUM" if cve_id != "—" else "INFO"
+            findings.append(Finding(
+                sev, "F", f"SDK detected: {sdk}",
+                detail=(f"{cve_id} — {desc}" if cve_id != "—" else desc),
+                source=_join_sources(sources),
+                evidence=f"package/class reference to '{sdk}'"
+            ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -711,25 +845,47 @@ IPV4_RE  = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 
 
-def analyze_urls(dex_strings: list[str], findings: list[Finding]):
-    urls, ips, emails = set(), set(), set()
-    for s in dex_strings:
-        urls.update(URL_RE.findall(s))
-        ips.update(IPV4_RE.findall(s))
-        emails.update(EMAIL_RE.findall(s))
+def analyze_urls(dex_entries, findings: list[Finding]):
+    urls:   dict[str, set[str]] = {}
+    ips:    dict[str, set[str]] = {}
+    emails: dict[str, set[str]] = {}
+
+    for s, src in dex_entries:
+        for u in URL_RE.findall(s):
+            urls.setdefault(u, set()).add(src)
+        for ip in IPV4_RE.findall(s):
+            ips.setdefault(ip, set()).add(src)
+        for e in EMAIL_RE.findall(s):
+            emails.setdefault(e, set()).add(src)
 
     if urls:
-        findings.append(Finding("INFO", "G", "URLs extracted",
-                                f"{len(urls)} unique URL(s) found",
-                                extra={"urls": sorted(urls)[:30]}))
+        all_sources = set().union(*urls.values())
+        first = sorted(urls)[0]
+        findings.append(Finding(
+            "INFO", "G", "URLs extracted",
+            detail=f"{len(urls)} unique URL(s) — full list below",
+            source=_join_sources(all_sources),
+            evidence=f"first URL: {_trunc(first, 90)}",
+            extra={"urls": sorted(urls)},          # ← no truncation
+        ))
     if ips:
-        findings.append(Finding("INFO", "G", "IP addresses extracted",
-                                f"{len(ips)} unique IP(s) found",
-                                extra={"ips": sorted(ips)[:30]}))
+        all_sources = set().union(*ips.values())
+        findings.append(Finding(
+            "INFO", "G", "IP addresses extracted",
+            detail=f"{len(ips)} unique IP(s) — full list below",
+            source=_join_sources(all_sources),
+            evidence=f"first IP: {sorted(ips)[0]}",
+            extra={"ips": sorted(ips)},            # ← no truncation
+        ))
     if emails:
-        findings.append(Finding("LOW", "G", "Email addresses embedded",
-                                f"{len(emails)} unique email(s) found",
-                                extra={"emails": sorted(emails)[:30]}))
+        all_sources = set().union(*emails.values())
+        findings.append(Finding(
+            "LOW", "G", "Email addresses embedded",
+            detail=f"{len(emails)} unique email(s) — full list below",
+            source=_join_sources(all_sources),
+            evidence=f"first email: {sorted(emails)[0]}",
+            extra={"emails": sorted(emails)},      # ← no truncation
+        ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -744,7 +900,6 @@ def analyze_entropy(apk: zipfile.ZipFile, findings: list[Finding]):
             blob = apk.read(name)
         except Exception:
             continue
-        # slide window over 4 KB chunks
         high = 0
         for i in range(0, len(blob), 4096):
             chunk = blob[i:i + 4096]
@@ -753,8 +908,12 @@ def analyze_entropy(apk: zipfile.ZipFile, findings: list[Finding]):
             if shannon_entropy(chunk) > 7.2:
                 high += 1
         if high >= 3:
-            findings.append(Finding("MEDIUM", "H", "High-entropy blob",
-                                    f"{name}: {high} high-entropy chunks"))
+            findings.append(Finding(
+                "MEDIUM", "H", "High-entropy blob",
+                detail=f"{high} high-entropy chunks",
+                source=name,
+                evidence=f"chunk entropy > 7.2 bits/byte in {name}"
+            ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -765,34 +924,45 @@ TAINT_SOURCES = ("getStringExtra", "getIntent", "getData", "getExtras")
 TAINT_SINKS   = ("exec(", "rawQuery", "execSQL", "loadUrl", "addJavascriptInterface")
 
 
-def analyze_taint(dex_strings: list[str], findings: list[Finding]):
-    joined = "\n".join(dex_strings)
-    has_source = any(s in joined for s in TAINT_SOURCES)
-    has_sink   = any(s in joined for s in TAINT_SINKS)
-    if has_source and has_sink:
-        findings.append(Finding("MEDIUM", "I", "Taint hint",
-                                "Intent data sources and dangerous sinks "
-                                "both present — possible injection path"))
+def analyze_taint(dex_entries, findings: list[Finding]):
+    src_hit = next((s for n in TAINT_SOURCES
+                    for s, _ in dex_entries if n in s), None)
+    sink_hit = next((s for n in TAINT_SINKS
+                     for s, _ in dex_entries if n in s), None)
+    if src_hit and sink_hit:
+        findings.append(Finding(
+            "MEDIUM", "I", "Taint hint",
+            detail="Intent data sources and dangerous sinks both present — "
+                   "possible injection path",
+            source="DEX strings",
+            evidence=f"sources: {TAINT_SOURCES[0]}… · sinks: {TAINT_SINKS[0]}…"
+        ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # SECTION J: APK INTEGRITY
 # ═══════════════════════════════════════════════════════════════════════════
 
-def analyze_integrity(apk_path: str, apk: zipfile.ZipFile,
-                      findings: list[Finding]):
-    # Look for META-INF signature files
+def analyze_integrity(apk: zipfile.ZipFile, findings: list[Finding]):
+    names = apk.namelist()
     has_sig = any(n.startswith("META-INF/") and
                   (n.endswith(".RSA") or n.endswith(".DSA") or n.endswith(".EC"))
-                  for n in apk.namelist())
+                  for n in names)
     if not has_sig:
-        findings.append(Finding("CRITICAL", "J", "APK is unsigned",
-                                "No signing certificate in META-INF"))
-    # Check zip structure for duplicate entries
-    names = apk.namelist()
+        findings.append(Finding(
+            "CRITICAL", "J", "APK is unsigned",
+            detail="No signing certificate in META-INF",
+            source="APK zip structure",
+            evidence="no META-INF/*.{RSA,DSA,EC} entry"
+        ))
     if len(names) != len(set(names)):
-        findings.append(Finding("MEDIUM", "J", "Duplicate ZIP entries",
-                                "Zip allows multiple entries with the same name"))
+        dupes = [n for n, c in Counter(names).items() if c > 1]
+        findings.append(Finding(
+            "MEDIUM", "J", "Duplicate ZIP entries",
+            detail="Zip allows multiple entries with the same name",
+            source="APK zip structure",
+            evidence="duplicates: " + ", ".join(dupes[:3])
+        ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -800,21 +970,24 @@ def analyze_integrity(apk_path: str, apk: zipfile.ZipFile,
 # ═══════════════════════════════════════════════════════════════════════════
 
 def analyze_xrefs(axml: AXMLParser, findings: list[Finding]):
-    # Deep links
-    for name, attrs in axml.activities():
-        if any("android.intent.action.VIEW" == str(v) for v in attrs.values()):
-            findings.append(Finding("MEDIUM", "K",
-                                    "Hidden/deep-link entry point",
-                                    f"Activity {attrs.get('name','?')} "
-                                    "handles VIEW intent"))
-    # Components tied to permissions
+    for _, attrs in axml.activities():
+        if any(str(v) == "android.intent.action.VIEW" for v in attrs.values()):
+            findings.append(Finding(
+                "MEDIUM", "K", "Hidden/deep-link entry point",
+                detail=f"Activity {attrs.get('name','?')} handles VIEW intent",
+                source="AndroidManifest.xml",
+                evidence=f"<intent-filter action='VIEW'> on "
+                         f"{attrs.get('name','?')}"
+            ))
     for name, attrs in axml.elements:
-        if name in ("activity", "service", "receiver", "provider"):
-            if "permission" in attrs:
-                findings.append(Finding("INFO", "K",
-                                        "Permission-protected component",
-                                        f"{attrs.get('name','?')} "
-                                        f"→ {attrs['permission']}"))
+        if name in ("activity", "service", "receiver", "provider") \
+                and "permission" in attrs:
+            findings.append(Finding(
+                "INFO", "K", "Permission-protected component",
+                detail=f"{attrs.get('name','?')} → {attrs['permission']}",
+                source="AndroidManifest.xml",
+                evidence=f"<{name} android:permission='{attrs['permission']}'>"
+            ))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -827,10 +1000,6 @@ def get_pid(serial, package):
 
 
 def monitor_logcat(serial, package, duration=None, on_alert=None):
-    """
-    Background thread parses `adb logcat -v time` line by line.
-    on_alert(dict) is called for every matched sensitive value.
-    """
     alerts: list[dict] = []
     stop = threading.Event()
     pid = get_pid(serial, package)
@@ -852,9 +1021,10 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
         box=ROUNDED, border_style="yellow"
     ))
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL,
-                            text=True, bufsize=1, errors="replace")
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, bufsize=1, errors="replace"
+    )
 
     def _classify(line):
         for label, pat in SENSITIVE_PATTERNS.items():
@@ -917,10 +1087,52 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# EMPTY-SECTION HELPER
+# ═══════════════════════════════════════════════════════════════════════════
+
+def get_empty_sections(findings, alerts, checked_sections):
+    """Sections that were run but produced zero findings."""
+    found = {f.section for f in findings}
+    if alerts:
+        found.add("R")
+    return [s for s in checked_sections if s not in found]
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # REPORT WRITER
 # ═══════════════════════════════════════════════════════════════════════════
 
-def write_report(path, package, findings, alerts, apk=None):
+def _report_finding(L: list, f: Finding, idx: int | None = None):
+    prefix = f"{idx}. " if idx is not None else "  "
+    L.append(f"{prefix}[{f.severity}] {f.title}")
+    if f.source:
+        L.append(f"     Where      : {f.source}")
+    if f.evidence:
+        L.append(f"     Evidence   : {f.evidence}")
+    if f.detail:
+        L.append(f"     Detail     : {f.detail}")
+    d = f.describe()
+    if d:
+        if isinstance(d, tuple):
+            L.append(f"     What it is : {d[0]}")
+            L.append(f"     Test it    : {d[1]}")
+        else:
+            L.append(f"     Notes      : {d}")
+    # FULL extra dict — no truncation
+    if f.extra:
+        for k, v in f.extra.items():
+            if isinstance(v, list):
+                if not v:
+                    L.append(f"       {k}: (none)")
+                else:
+                    for it in v:
+                        L.append(f"       {k}: {it}")
+            else:
+                L.append(f"       {k}: {v}")
+    L.append("")
+
+
+def write_report(path, package, findings, alerts, apk=None, checked_sections=None):
     bar = "=" * 72
     L = []
     L.append(bar)
@@ -933,67 +1145,72 @@ def write_report(path, package, findings, alerts, apk=None):
         L.append(f"SHA-256   : {sha256_file(apk)}")
     L.append("")
 
-    # Summary
+    # ── Summary ──
     counts = {s: 0 for s in SEVERITY_ORDER}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
     L.append("[SUMMARY]")
     for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
-        L.append(f"  {s:<9}: {counts.get(s, 0)}")
+        L.append(f"  {s:<9}: {counts[s]}")
     L.append(f"  Runtime sensitive alerts: {len(alerts)}")
     L.append("")
 
-    # Critical + High
+    # ── Critical + High ──
     hot = sorted([f for f in findings if f.severity in ("CRITICAL", "HIGH")],
-                 key=lambda x: SEVERITY_ORDER[x.severity])
+                 key=lambda x: (SEVERITY_ORDER[x.severity], x.title))
     if hot:
         L.append(bar)
         L.append("CRITICAL / HIGH FINDINGS")
         L.append(bar)
         for i, f in enumerate(hot, 1):
-            L.append(f"{i}. [{f.severity}] {f.title}")
-            if f.detail:
-                L.append(f"   Detail     : {f.detail}")
-            d = f.describe()
-            if d:
-                L.append(f"   What it is : {d[0]}")
-                L.append(f"   Test it    : {d[1]}")
-            L.append("")
+            _report_finding(L, f, i)
 
-    # Runtime alerts
+    # ── Medium ──
+    med = sorted([f for f in findings if f.severity == "MEDIUM"],
+                 key=lambda x: (x.section, x.title))
+    if med:
+        L.append(bar)
+        L.append("MEDIUM FINDINGS")
+        L.append(bar)
+        for i, f in enumerate(med, 1):
+            _report_finding(L, f, i)
+
+    # ── Runtime ──
     if alerts:
         L.append(bar)
         L.append("RUNTIME SENSITIVE DATA (logcat)")
         L.append(bar)
         for i, a in enumerate(alerts, 1):
             L.append(f"{i}. [{a['type']}] {a['masked']}  @ {a['time']}")
-            L.append(f"   Source: {a['line']}")
+            L.append(f"     Where      : logcat (runtime)")
+            L.append(f"     Source line: {a['line']}")
             L.append("")
 
-    # Other findings by section
-    rest = [f for f in findings if f.severity not in ("CRITICAL", "HIGH")]
+    # ── Low / Info grouped by section ──
+    rest = [f for f in findings if f.severity in ("LOW", "INFO")]
     if rest:
         L.append(bar)
-        L.append("OTHER FINDINGS (by section)")
+        L.append("LOW / INFO FINDINGS (by section)")
         L.append(bar)
-        for sec in "ABCDEFGHIJKR":
+        for sec in "ABCDEFGHIJK":
             items = [f for f in rest if f.section == sec]
             if not items:
                 continue
-            L.append(f"\n── Section {sec} ──")
+            L.append(f"\n── Section {sec} ({SECTION_NAMES[sec]}) ──")
             for f in items:
-                L.append(f"  [{f.severity}] {f.title}")
-                if f.detail:
-                    L.append(f"     {f.detail}")
-                if f.extra:
-                    for k, v in f.extra.items():
-                        if isinstance(v, list):
-                            for it in v[:10]:
-                                L.append(f"       {k}: {it}")
-                            if len(v) > 10:
-                                L.append(f"       … +{len(v) - 10} more")
-                        else:
-                            L.append(f"       {k}: {v}")
+                _report_finding(L, f)
+
+    # ── Empty sections ──
+    if checked_sections is not None:
+        empty = get_empty_sections(findings, alerts, checked_sections)
+        if empty:
+            L.append("")
+            L.append(bar)
+            L.append("SECTIONS WITH NO FINDINGS")
+            L.append(bar)
+            for s in empty:
+                L.append(f"  · Section {s} — {SECTION_NAMES[s]}: no findings")
+            L.append("")
 
     Path(path).write_text("\n".join(L), encoding="utf-8")
 
@@ -1002,7 +1219,29 @@ def write_report(path, package, findings, alerts, apk=None):
 # CONSOLE SUMMARY
 # ═══════════════════════════════════════════════════════════════════════════
 
-def show_summary(package, findings, alerts):
+def _fmt_console_list(findings: list[Finding]) -> str:
+    lines = []
+    for f in findings:
+        head = f"[bold {_sev_color(f.severity)}]{f.severity:<8}[/] {f.title}"
+        lines.append(head)
+        if f.source:
+            lines.append(f"         [dim]└─[/] [cyan]{_trunc(f.source, 70)}[/]")
+        if f.evidence:
+            lines.append(f"            [dim]{_trunc(f.evidence, 70)}[/]")
+    return "\n".join(lines)
+
+
+def _sev_color(sev: str) -> str:
+    return {
+        "CRITICAL": "bright_red",
+        "HIGH":     "red",
+        "MEDIUM":   "yellow",
+        "LOW":      "blue",
+        "INFO":     "dim",
+    }.get(sev, "white")
+
+
+def show_summary(package, findings, alerts, checked_sections=None):
     counts = {s: 0 for s in SEVERITY_ORDER}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
@@ -1015,20 +1254,45 @@ def show_summary(package, findings, alerts):
     t.add_row("CRITICAL", str(counts["CRITICAL"]))
     t.add_row("HIGH",     str(counts["HIGH"]))
     t.add_row("MEDIUM",   str(counts["MEDIUM"]))
-    t.add_row("LOW/INFO", str(counts["LOW"] + counts["INFO"]))
+    t.add_row("LOW / INFO", str(counts["LOW"] + counts["INFO"]))
     t.add_row("Runtime alerts", str(len(alerts)))
     console.print(t)
 
     hot = sorted([f for f in findings if f.severity in ("CRITICAL", "HIGH")],
-                 key=lambda x: SEVERITY_ORDER[x.severity])
+                 key=lambda x: (SEVERITY_ORDER[x.severity], x.title))
     if hot:
-        body = "\n".join(
-            f"[bold red]{f.severity}[/] — {f.title}"
-            + (f"  [dim]({f.detail[:60]})[/]" if f.detail else "")
-            for f in hot
+        console.print(Panel(
+            _fmt_console_list(hot),
+            title="[bold red]CRITICAL / HIGH[/]",
+            border_style="red", box=ROUNDED, padding=(0, 1)
+        ))
+
+    med = sorted([f for f in findings if f.severity == "MEDIUM"],
+                 key=lambda x: (x.section, x.title))
+    if med:
+        console.print(Panel(
+            _fmt_console_list(med),
+            title="[bold yellow]MEDIUM[/]",
+            border_style="yellow", box=ROUNDED, padding=(0, 1)
+        ))
+
+    low = [f for f in findings if f.severity in ("LOW", "INFO")]
+    if low:
+        console.print(
+            f"[dim]… plus {len(low)} LOW / INFO finding(s) — "
+            f"see the report file for details[/]"
         )
-        console.print(Panel.fit(body, title="[bold]Critical / High[/]",
-                                border_style="red", box=ROUNDED))
+
+    # ── Not-found sections (CLI) ──
+    if checked_sections is not None:
+        empty = get_empty_sections(findings, alerts, checked_sections)
+        if empty:
+            console.print("\n[bold]Sections with no findings:[/]")
+            for s in empty:
+                console.print(
+                    f"  [dim]· Section {s} — {SECTION_NAMES[s]} "
+                    f"[not found][/]"
+                )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1055,6 +1319,7 @@ def main():
         ap.error("Provide --apk and/or --run --package <pkg>")
 
     findings: list[Finding] = []
+    checked_sections: list[str] = []
 
     # ── STATIC ANALYSIS ─────────────────────────────────────────────────
     if args.apk:
@@ -1062,12 +1327,14 @@ def main():
             console.print(f"[red]APK not found: {args.apk}[/]")
             sys.exit(1)
 
-        with console.status("[cyan]Reading APK…[/]", spinner="dots"):
-            try:
-                apk = zipfile.ZipFile(args.apk)
-            except zipfile.BadZipFile:
-                console.print("[red]Not a valid APK (zip) file[/]")
-                sys.exit(1)
+        try:
+            apk = zipfile.ZipFile(args.apk)
+        except zipfile.BadZipFile:
+            console.print("[red]Not a valid APK (zip) file[/]")
+            sys.exit(1)
+
+        # Mark A-K as checked (even if nothing is found)
+        checked_sections.extend(list("ABCDEFGHIJK"))
 
         with console.status("[cyan]Parsing manifest…[/]", spinner="dots"):
             try:
@@ -1077,27 +1344,21 @@ def main():
                 axml = None
 
         with console.status("[cyan]Extracting DEX strings…[/]", spinner="dots"):
-            dex_strings: list[str] = []
-            for n in apk.namelist():
-                if n.endswith(".dex"):
-                    try:
-                        dex_strings.extend(extract_dex_strings(apk.read(n)))
-                    except Exception:
-                        pass
+            dex_entries = collect_dex_entries(apk)
 
         with console.status("[cyan]Running analyzers…[/]", spinner="dots"):
             if axml:
                 analyze_manifest(axml, findings)
                 analyze_xrefs(axml, findings)
-            analyze_code(dex_strings, findings)
-            analyze_packers(apk.namelist(), dex_strings, findings)
-            analyze_certs(args.apk, findings)
+            analyze_code(dex_entries, findings)
+            analyze_packers(apk.namelist(), dex_entries, findings)
+            analyze_certs(args.apk, apk, findings)
             analyze_native(apk, findings)
-            analyze_sdks(dex_strings, findings)
-            analyze_urls(dex_strings, findings)
+            analyze_sdks(dex_entries, findings)
+            analyze_urls(dex_entries, findings)
             analyze_entropy(apk, findings)
-            analyze_taint(dex_strings, findings)
-            analyze_integrity(args.apk, apk, findings)
+            analyze_taint(dex_entries, findings)
+            analyze_integrity(apk, findings)
 
         apk.close()
 
@@ -1111,9 +1372,13 @@ def main():
             console.print("[red]adb not found in PATH[/]")
             sys.exit(1)
 
+        checked_sections.append("R")
+
         def on_alert(a):
-            console.print(f"[bold red]⚠ {a['type']}[/] → "
-                          f"[yellow]{a['masked']}[/] [dim]({a['time']})[/]")
+            console.print(
+                f"[bold red]⚠ {a['type']}[/] → "
+                f"[yellow]{a['masked']}[/] [dim]({a['time']})[/]"
+            )
             console.print(f"[dim]   {a['line']}[/]")
 
         alerts = monitor_logcat(args.serial, args.package,
@@ -1121,13 +1386,14 @@ def main():
                                 on_alert=on_alert)
 
     # ── SUMMARY + REPORT ────────────────────────────────────────────────
-    show_summary(args.package, findings, alerts)
+    show_summary(args.package, findings, alerts, checked_sections)
 
     out = args.report or (
         f"report_{args.package or Path(args.apk).stem}_"
         f"{datetime.now():%Y%m%d_%H%M%S}.txt"
     )
-    write_report(out, args.package, findings, alerts, apk=args.apk)
+    write_report(out, args.package, findings, alerts,
+                 apk=args.apk, checked_sections=checked_sections)
     console.print(f"\n[green]✓[/] Report saved → [cyan]{out}[/]")
 
 
