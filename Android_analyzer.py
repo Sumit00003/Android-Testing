@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Android Security Analyzer  ·  v2.2
+Android Security Analyzer  ·  v2.3
 ===================================
 Static + runtime security audit for Android applications.
 
-Console : summary + CRITICAL/HIGH/MEDIUM findings (with source) + live logcat alerts
-          + list of sections that produced no findings
-Report  : full organised report with plain-English descriptions AND provenance
+Console : summary + section summary + CRITICAL/HIGH/MEDIUM findings + live logcat alerts
+Report  : per-section, every finding with full provenance, or "NO FINDINGS"
 
 Sections
 --------
@@ -17,12 +16,6 @@ C. Packer fingerprints        I. Taint hints
 D. Certificates               J. APK integrity
 E. Native libraries           K. Cross-references
 F. SDK + CVE map              R. Runtime logcat monitor (--run)
-
-Usage
------
-  python Android_analyzer.py --apk app.apk
-  python Android_analyzer.py --package com.example.bank --run --watch 60 --report out.txt
-  python Android_analyzer.py --apk app.apk --package com.example.bank --run
 """
 
 from __future__ import annotations
@@ -48,7 +41,6 @@ try:
     from rich.table import Table
     from rich.panel import Panel
     from rich.box import ROUNDED, SIMPLE
-    from rich.text import Text
 except ImportError:
     print("Missing dependency.  Install with:  pip install rich")
     sys.exit(1)
@@ -74,6 +66,15 @@ SECTION_NAMES = {
     "J": "APK integrity",
     "K": "Cross-references",
     "R": "Runtime logcat monitor",
+}
+
+# Compact labels used by the CLI section summary
+SHORT_LABEL = {
+    "URLs extracted": "URLs",
+    "IP addresses extracted": "IPs",
+    "Email addresses embedded": "emails",
+    "Application uses JNI": "native libs",
+    "Permission-protected component": "protected components",
 }
 
 DANGEROUS_PERMISSIONS = {
@@ -156,7 +157,6 @@ SENSITIVE_PATTERNS = {
     "JWT":              r"\beyJ[A-Za-z0-9_\-]+\.eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b",
 }
 
-# ─── Plain-English finding descriptions ────────────────────────────────────
 FINDING_DESCRIPTIONS = {
     "Application is debuggable":
         ("The app can be attached to a debugger. An attacker with USB access can inspect "
@@ -285,14 +285,18 @@ class Finding:
         return FINDING_DESCRIPTIONS.get(self.title)
 
 
-def _join_sources(sources, max_show=2):
+def _join_sources(sources, max_show=None):
+    """Join source file names. Default: show all (no truncation)."""
     sources = list(sources)
-    if len(sources) <= max_show:
+    if not sources:
+        return ""
+    if max_show is None or len(sources) <= max_show:
         return ", ".join(sources)
     return f"{', '.join(sources[:max_show])} (+{len(sources) - max_show} more)"
 
 
 def _trunc(s: str, n: int = 90) -> str:
+    """Truncate for CLI display only. Report always shows the full text."""
     s = s.replace("\n", " ").strip()
     return s if len(s) <= n else s[:n - 1] + "…"
 
@@ -365,8 +369,6 @@ def shannon_entropy(data: bytes) -> float:
 # ═══════════════════════════════════════════════════════════════════════════
 
 class AXMLParser:
-    """Minimal Android binary XML parser sufficient for manifest auditing."""
-
     def __init__(self, data: bytes):
         self.data = data
         self.strings: list[str] = []
@@ -377,7 +379,6 @@ class AXMLParser:
         d = self.data
         if len(d) < 8 or d[:4] != b"\x03\x00\x08\x00":
             raise ValueError("Not a binary AXML file")
-
         _ftype, fhsize, fsize = struct.unpack_from("<HHI", d, 0)
         pos = fhsize
         while pos + 8 <= min(fsize, len(d)):
@@ -395,7 +396,6 @@ class AXMLParser:
         string_count, _style_count = struct.unpack_from("<II", d, offset + 8)
         flags, strings_start, _styles = struct.unpack_from("<III", d, offset + 16)
         is_utf8 = bool(flags & 0x100)
-
         offsets_base = offset + 28
         str_data_base = offset + strings_start
         strings = []
@@ -436,20 +436,17 @@ class AXMLParser:
             attr_start, attr_size, attr_count = struct.unpack_from("<HHH", d, offset + 24)
         except struct.error:
             return
-
         name = self.strings[name_idx] if name_idx < len(self.strings) else "?"
         attrs = {}
         attr_base = offset + 16 + attr_start
-
         for i in range(attr_count):
             apos = attr_base + i * attr_size
             if apos + 20 > len(d):
                 break
-            a_ns, a_name, a_raw = struct.unpack_from("<III", d, apos)
+            _a_ns, a_name, a_raw = struct.unpack_from("<III", d, apos)
             _a_size, _res0, a_type, a_data = struct.unpack_from("<HBBI", d, apos + 12)
             attr_name = (self.strings[a_name]
                          if a_name < len(self.strings) else f"?{a_name}")
-
             if a_type == 0x03:
                 val = self.strings[a_data] if a_data < len(self.strings) else ""
             elif a_type == 0x01:
@@ -467,7 +464,6 @@ class AXMLParser:
                     val = self.strings[a_raw]
                 else:
                     val = f"0x{a_data:x}"
-
             attrs[attr_name] = val
         self.elements.append((name, attrs))
 
@@ -506,7 +502,6 @@ def extract_dex_strings_with_source(dex: bytes, source_name: str) -> list[tuple[
         off = struct.unpack_from("<I", dex, 0x3C)[0]
     except struct.error:
         return []
-
     out: list[tuple[str, str]] = []
     for i in range(size):
         ptr = off + i * 4
@@ -557,7 +552,6 @@ def find_needle(dex_entries, needle: str) -> tuple[str, str] | None:
 
 def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
     app = axml.app_attrs()
-
     if app.get("debuggable") is True:
         findings.append(Finding(
             "HIGH", "A", "Application is debuggable",
@@ -578,7 +572,6 @@ def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
             source="AndroidManifest.xml",
             evidence="<application android:usesCleartextTraffic='true'>"
         ))
-
     for kind, getter in (("Activity", axml.activities),
                          ("Service", axml.services),
                          ("Receiver", axml.receivers),
@@ -587,22 +580,18 @@ def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
             name = attrs.get("name", "?")
             if attrs.get("exported") is True and not attrs.get("permission"):
                 findings.append(Finding(
-                    "HIGH", "A",
-                    f"Exported {kind} without permission",
+                    "HIGH", "A", f"Exported {kind} without permission",
                     detail=name,
                     source="AndroidManifest.xml",
-                    evidence=f"<{kind.lower()} android:name='{name}' "
-                             f"android:exported='true'>"
+                    evidence=f"<{kind.lower()} android:name='{name}' android:exported='true'>"
                 ))
             if kind == "Provider" and attrs.get("grantUriPermissions") is True:
                 findings.append(Finding(
                     "MEDIUM", "A", "Provider grants URI permissions",
                     detail=name,
                     source="AndroidManifest.xml",
-                    evidence=f"<provider android:name='{name}' "
-                             f"android:grantUriPermissions='true'>"
+                    evidence=f"<provider android:name='{name}' android:grantUriPermissions='true'>"
                 ))
-
     for p in axml.uses_permissions():
         if p in DANGEROUS_PERMISSIONS:
             findings.append(Finding(
@@ -612,16 +601,13 @@ def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
                 evidence=f"<uses-permission android:name='{p}'>",
                 extra={"perm": p},
             ))
-
     for _, attrs in axml.activities():
         if attrs.get("filterTouchesWhenObscured") not in (True, "true"):
             findings.append(Finding(
-                "LOW", "A",
-                "Tap-jacking (setFilterTouchesWhenObscured missing)",
+                "LOW", "A", "Tap-jacking (setFilterTouchesWhenObscured missing)",
                 detail=attrs.get("name", "?"),
                 source="AndroidManifest.xml",
-                evidence=f"<activity android:name='{attrs.get('name','?')}'> "
-                         f"missing android:filterTouchesWhenObscured"
+                evidence=f"<activity android:name='{attrs.get('name','?')}'> missing filterTouchesWhenObscured"
             ))
             break
 
@@ -631,9 +617,7 @@ def analyze_manifest(axml: AXMLParser, findings: list[Finding]):
 # ═══════════════════════════════════════════════════════════════════════════
 
 CODE_PATTERNS = {
-    "Command execution": [
-        "Runtime;->exec", "ProcessBuilder;->start", "Ljava/lang/Runtime;",
-    ],
+    "Command execution": ["Runtime;->exec", "ProcessBuilder;->start", "Ljava/lang/Runtime;"],
     "WebView JS interface exposed": ["addJavascriptInterface"],
     "WebView JavaScript enabled":   ["setJavaScriptEnabled"],
     "Dynamic code loading": [
@@ -644,12 +628,8 @@ CODE_PATTERNS = {
         "java/lang/reflect/Method;->invoke", "Class;->forName",
         "getDeclaredMethod", "getDeclaredField",
     ],
-    "SQL usage (rawQuery/execSQL)": [
-        "rawQuery", "execSQL", "compileStatement",
-    ],
-    "Weak hash algorithm": [
-        "MD5", "SHA1", "SHA-1", "MessageDigest",
-    ],
+    "SQL usage (rawQuery/execSQL)": ["rawQuery", "execSQL", "compileStatement"],
+    "Weak hash algorithm": ["MD5", "SHA1", "SHA-1", "MessageDigest"],
 }
 
 
@@ -663,10 +643,9 @@ def analyze_code(dex_entries, findings: list[Finding]):
                     "MEDIUM", "B", title,
                     detail=f"matched '{needle}'",
                     source=src,
-                    evidence=_trunc(matched_str, 110),
+                    evidence=matched_str,      # full string — not truncated
                 ))
                 break
-
     secret_re = re.compile(
         r"(?i)(?:api[_-]?key|secret|client[_-]?secret|access[_-]?token)"
         r"\s*[=:]\s*['\"]?([A-Za-z0-9._\-]{16,})"
@@ -680,7 +659,7 @@ def analyze_code(dex_entries, findings: list[Finding]):
                 "HIGH", "B", "Suspicious hardcoded secret",
                 detail=f"looks like: {m.group(0)[:60]}",
                 source=src,
-                evidence=_trunc(s, 110),
+                evidence=s,                # full string
             ))
             if len(seen_values) >= 5:
                 break
@@ -709,7 +688,7 @@ def analyze_packers(apk_names, dex_entries, findings: list[Finding]):
                     "INFO", "C", "Packer / obfuscator detected",
                     detail=f"{packer} (matched: {s})",
                     source=hit[1],
-                    evidence=_trunc(hit[0], 110),
+                    evidence=hit[0],
                 ))
                 return
 
@@ -727,43 +706,32 @@ def analyze_certs(apk_path: str, apk: zipfile.ZipFile, findings: list[Finding]):
             source="(environment)"
         ))
         return
-
     cert_files = [n for n in apk.namelist()
                   if n.startswith("META-INF/") and
                   (n.endswith(".RSA") or n.endswith(".DSA") or n.endswith(".EC"))]
     cert_src = cert_files[0] if cert_files else "APK signature"
-
     rc, out, _ = run([kt, "-printcert", "-jarfile", apk_path], timeout=30)
     if rc != 0:
-        findings.append(Finding(
-            "INFO", "D", "Certificate parse failed",
-            detail=out[:200], source=cert_src
-        ))
+        findings.append(Finding("INFO", "D", "Certificate parse failed",
+                                detail=out[:200], source=cert_src))
         return
-
     if "CN=Android Debug" in out:
         findings.append(Finding(
             "HIGH", "D", "Debug certificate",
             detail="APK signed with Android's debug key",
-            source=cert_src,
-            evidence="CN=Android Debug"
+            source=cert_src, evidence="CN=Android Debug"
         ))
-
     for weak in ("MD5withRSA", "SHA1withRSA", "MD5withECDSA"):
         if weak in out:
             findings.append(Finding(
                 "MEDIUM", "D", "Weak signature algorithm",
                 detail=f"{weak} found in certificate",
-                source=cert_src,
-                evidence=weak
+                source=cert_src, evidence=weak
             ))
-
     rc2, out2, _ = run([kt, "-printcert", "-jarfile", apk_path, "-v"], timeout=30)
     if rc2 == 0:
-        v2_off = ("APK Signature Scheme v2: false" in out2) or \
-                 ("APK Signature Scheme v2" not in out2)
-        v3_off = ("APK Signature Scheme v3: false" in out2) or \
-                 ("APK Signature Scheme v3" not in out2)
+        v2_off = ("APK Signature Scheme v2: false" in out2) or ("APK Signature Scheme v2" not in out2)
+        v3_off = ("APK Signature Scheme v3: false" in out2) or ("APK Signature Scheme v3" not in out2)
         if v2_off and v3_off:
             findings.append(Finding(
                 "HIGH", "D", "Weak signing (v1 only)",
@@ -788,14 +756,12 @@ def analyze_native(apk: zipfile.ZipFile, findings: list[Finding]):
     so_files = [n for n in apk.namelist() if n.endswith(".so")]
     if not so_files:
         return
-
     findings.append(Finding(
         "INFO", "E", "Application uses JNI",
         detail=f"{len(so_files)} native librar(y/ies)",
-        source=", ".join(so_files[:3]) + ("…" if len(so_files) > 3 else ""),
+        source=", ".join(so_files),          # full list of .so files
         evidence=f"example: {so_files[0]}"
     ))
-
     for so in so_files:
         try:
             blob = apk.read(so)
@@ -824,14 +790,13 @@ def analyze_sdks(dex_entries, findings: list[Finding]):
             if sdk in s:
                 found.setdefault(sdk, set()).add(src)
                 break
-
     for sdk, sources in found.items():
         for cve_id, desc in SDK_CVE_MAP[sdk]:
             sev = "MEDIUM" if cve_id != "—" else "INFO"
             findings.append(Finding(
                 sev, "F", f"SDK detected: {sdk}",
                 detail=(f"{cve_id} — {desc}" if cve_id != "—" else desc),
-                source=_join_sources(sources),
+                source=_join_sources(sources),   # all sources, not truncated
                 evidence=f"package/class reference to '{sdk}'"
             ))
 
@@ -849,7 +814,6 @@ def analyze_urls(dex_entries, findings: list[Finding]):
     urls:   dict[str, set[str]] = {}
     ips:    dict[str, set[str]] = {}
     emails: dict[str, set[str]] = {}
-
     for s, src in dex_entries:
         for u in URL_RE.findall(s):
             urls.setdefault(u, set()).add(src)
@@ -860,13 +824,13 @@ def analyze_urls(dex_entries, findings: list[Finding]):
 
     if urls:
         all_sources = set().union(*urls.values())
-        first = sorted(urls)[0]
         findings.append(Finding(
             "INFO", "G", "URLs extracted",
             detail=f"{len(urls)} unique URL(s) — full list below",
             source=_join_sources(all_sources),
-            evidence=f"first URL: {_trunc(first, 90)}",
-            extra={"urls": sorted(urls)},          # ← no truncation
+            evidence=f"first URL: {sorted(urls)[0]}",
+            extra={"urls": sorted(urls),                      # full list — no truncation
+                   "url_sources": {u: sorted(srcs) for u, srcs in urls.items()}},
         ))
     if ips:
         all_sources = set().union(*ips.values())
@@ -875,7 +839,7 @@ def analyze_urls(dex_entries, findings: list[Finding]):
             detail=f"{len(ips)} unique IP(s) — full list below",
             source=_join_sources(all_sources),
             evidence=f"first IP: {sorted(ips)[0]}",
-            extra={"ips": sorted(ips)},            # ← no truncation
+            extra={"ips": sorted(ips)},
         ))
     if emails:
         all_sources = set().union(*emails.values())
@@ -884,7 +848,7 @@ def analyze_urls(dex_entries, findings: list[Finding]):
             detail=f"{len(emails)} unique email(s) — full list below",
             source=_join_sources(all_sources),
             evidence=f"first email: {sorted(emails)[0]}",
-            extra={"emails": sorted(emails)},      # ← no truncation
+            extra={"emails": sorted(emails)},
         ))
 
 
@@ -925,15 +889,12 @@ TAINT_SINKS   = ("exec(", "rawQuery", "execSQL", "loadUrl", "addJavascriptInterf
 
 
 def analyze_taint(dex_entries, findings: list[Finding]):
-    src_hit = next((s for n in TAINT_SOURCES
-                    for s, _ in dex_entries if n in s), None)
-    sink_hit = next((s for n in TAINT_SINKS
-                     for s, _ in dex_entries if n in s), None)
+    src_hit = next((s for n in TAINT_SOURCES for s, _ in dex_entries if n in s), None)
+    sink_hit = next((s for n in TAINT_SINKS for s, _ in dex_entries if n in s), None)
     if src_hit and sink_hit:
         findings.append(Finding(
             "MEDIUM", "I", "Taint hint",
-            detail="Intent data sources and dangerous sinks both present — "
-                   "possible injection path",
+            detail="Intent data sources and dangerous sinks both present — possible injection path",
             source="DEX strings",
             evidence=f"sources: {TAINT_SOURCES[0]}… · sinks: {TAINT_SINKS[0]}…"
         ))
@@ -961,7 +922,7 @@ def analyze_integrity(apk: zipfile.ZipFile, findings: list[Finding]):
             "MEDIUM", "J", "Duplicate ZIP entries",
             detail="Zip allows multiple entries with the same name",
             source="APK zip structure",
-            evidence="duplicates: " + ", ".join(dupes[:3])
+            evidence="duplicates: " + ", ".join(dupes)
         ))
 
 
@@ -976,8 +937,7 @@ def analyze_xrefs(axml: AXMLParser, findings: list[Finding]):
                 "MEDIUM", "K", "Hidden/deep-link entry point",
                 detail=f"Activity {attrs.get('name','?')} handles VIEW intent",
                 source="AndroidManifest.xml",
-                evidence=f"<intent-filter action='VIEW'> on "
-                         f"{attrs.get('name','?')}"
+                evidence=f"<intent-filter action='VIEW'> on {attrs.get('name','?')}"
             ))
     for name, attrs in axml.elements:
         if name in ("activity", "service", "receiver", "provider") \
@@ -1003,7 +963,6 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
     alerts: list[dict] = []
     stop = threading.Event()
     pid = get_pid(serial, package)
-
     cmd = adb_cmd(serial, "logcat", "-v", "time", "-T", "1")
     if pid:
         cmd += ["--pid", pid]
@@ -1014,8 +973,7 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
         "[bold yellow]Runtime monitoring active[/]\n\n"
         f"  Package : [cyan]{package}[/]\n"
         f"  PID     : [cyan]{pid or 'unknown'}[/]\n"
-        f"  Mode    : "
-        f"{'timed (' + str(duration) + 's)' if duration else 'until Ctrl+C'}\n\n"
+        f"  Mode    : {'timed (' + str(duration) + 's)' if duration else 'until Ctrl+C'}\n\n"
         "Please interact with the app now (login, payments, profile, etc.).\n"
         "Sensitive values in logs are flagged live below.",
         box=ROUNDED, border_style="yellow"
@@ -1054,7 +1012,7 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
                     "type":   label,
                     "value":  value,
                     "masked": masked,
-                    "line":   line.strip()[:250],
+                    "line":   line.strip()[:400],
                     "time":   datetime.now().strftime("%H:%M:%S"),
                 }
                 alerts.append(alert)
@@ -1087,22 +1045,11 @@ def monitor_logcat(serial, package, duration=None, on_alert=None):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# EMPTY-SECTION HELPER
-# ═══════════════════════════════════════════════════════════════════════════
-
-def get_empty_sections(findings, alerts, checked_sections):
-    """Sections that were run but produced zero findings."""
-    found = {f.section for f in findings}
-    if alerts:
-        found.add("R")
-    return [s for s in checked_sections if s not in found]
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# REPORT WRITER
+# REPORT WRITER — PER-SECTION, FULL DETAIL
 # ═══════════════════════════════════════════════════════════════════════════
 
 def _report_finding(L: list, f: Finding, idx: int | None = None):
+    """Write one finding with full detail. Never truncates."""
     prefix = f"{idx}. " if idx is not None else "  "
     L.append(f"{prefix}[{f.severity}] {f.title}")
     if f.source:
@@ -1118,17 +1065,21 @@ def _report_finding(L: list, f: Finding, idx: int | None = None):
             L.append(f"     Test it    : {d[1]}")
         else:
             L.append(f"     Notes      : {d}")
-    # FULL extra dict — no truncation
     if f.extra:
         for k, v in f.extra.items():
             if isinstance(v, list):
-                if not v:
-                    L.append(f"       {k}: (none)")
-                else:
-                    for it in v:
-                        L.append(f"       {k}: {it}")
+                L.append(f"     {k} ({len(v)} item{'s' if len(v) != 1 else ''}):")
+                for i, it in enumerate(v, 1):
+                    L.append(f"       [{i}/{len(v)}] {it}")
+            elif isinstance(v, dict):
+                L.append(f"     {k} ({len(v)} entries):")
+                for kk, vv in v.items():
+                    if isinstance(vv, list):
+                        L.append(f"       · {kk}  →  {', '.join(vv)}")
+                    else:
+                        L.append(f"       · {kk}  →  {vv}")
             else:
-                L.append(f"       {k}: {v}")
+                L.append(f"     {k}: {v}")
     L.append("")
 
 
@@ -1145,79 +1096,146 @@ def write_report(path, package, findings, alerts, apk=None, checked_sections=Non
         L.append(f"SHA-256   : {sha256_file(apk)}")
     L.append("")
 
-    # ── Summary ──
+    # ── Severity summary ────────────────────────────────────────────────
     counts = {s: 0 for s in SEVERITY_ORDER}
     for f in findings:
         counts[f.severity] = counts.get(f.severity, 0) + 1
-    L.append("[SUMMARY]")
+    L.append("[SEVERITY SUMMARY]")
     for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"):
         L.append(f"  {s:<9}: {counts[s]}")
-    L.append(f"  Runtime sensitive alerts: {len(alerts)}")
+    L.append(f"  Runtime alerts: {len(alerts)}")
     L.append("")
 
-    # ── Critical + High ──
-    hot = sorted([f for f in findings if f.severity in ("CRITICAL", "HIGH")],
-                 key=lambda x: (SEVERITY_ORDER[x.severity], x.title))
-    if hot:
+    # ── Section index ───────────────────────────────────────────────────
+    sections_to_show = checked_sections or list("ABCDEFGHIJKR")
+    L.append("[SECTION INDEX]")
+    for sec in sections_to_show:
+        sec_findings = [f for f in findings if f.section == sec]
+        if sec == "R":
+            status = f"{len(alerts)} alert(s)" if alerts else "no findings"
+        elif not sec_findings:
+            status = "no findings"
+        else:
+            sc = Counter(f.severity for f in sec_findings)
+            parts = [f"{sc[s]} {s}" for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+                     if sc[s]]
+            status = ", ".join(parts)
+        L.append(f"  Section {sec} — {SECTION_NAMES[sec]:<28} : {status}")
+    L.append("")
+
+    # ── Per-section detail ──────────────────────────────────────────────
+    for sec in sections_to_show:
+        L.append("")
         L.append(bar)
-        L.append("CRITICAL / HIGH FINDINGS")
+        L.append(f"SECTION {sec} — {SECTION_NAMES[sec]}")
         L.append(bar)
-        for i, f in enumerate(hot, 1):
+
+        if sec == "R":
+            if alerts:
+                L.append(f"Found: {len(alerts)} runtime sensitive-data alert(s)")
+                L.append("")
+                for i, a in enumerate(alerts, 1):
+                    L.append(f"{i}. [{a['type']}] {a['masked']}  @ {a['time']}")
+                    L.append(f"     Where      : logcat (runtime)")
+                    L.append(f"     Full value : {a['value']}")
+                    L.append(f"     Source line: {a['line']}")
+                    L.append("")
+            else:
+                L.append("NO FINDINGS — no sensitive data was detected in logcat during monitoring.")
+            continue
+
+        sec_findings = [f for f in findings if f.section == sec]
+        sec_findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.title))
+
+        if not sec_findings:
+            L.append("NO FINDINGS IN THIS SECTION.")
+            continue
+
+        sc = Counter(f.severity for f in sec_findings)
+        parts = [f"{sc[s]} {s}" for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
+                 if sc[s]]
+        L.append(f"Found: {len(sec_findings)} finding(s)  ({', '.join(parts)})")
+        L.append("")
+        for i, f in enumerate(sec_findings, 1):
             _report_finding(L, f, i)
-
-    # ── Medium ──
-    med = sorted([f for f in findings if f.severity == "MEDIUM"],
-                 key=lambda x: (x.section, x.title))
-    if med:
-        L.append(bar)
-        L.append("MEDIUM FINDINGS")
-        L.append(bar)
-        for i, f in enumerate(med, 1):
-            _report_finding(L, f, i)
-
-    # ── Runtime ──
-    if alerts:
-        L.append(bar)
-        L.append("RUNTIME SENSITIVE DATA (logcat)")
-        L.append(bar)
-        for i, a in enumerate(alerts, 1):
-            L.append(f"{i}. [{a['type']}] {a['masked']}  @ {a['time']}")
-            L.append(f"     Where      : logcat (runtime)")
-            L.append(f"     Source line: {a['line']}")
-            L.append("")
-
-    # ── Low / Info grouped by section ──
-    rest = [f for f in findings if f.severity in ("LOW", "INFO")]
-    if rest:
-        L.append(bar)
-        L.append("LOW / INFO FINDINGS (by section)")
-        L.append(bar)
-        for sec in "ABCDEFGHIJK":
-            items = [f for f in rest if f.section == sec]
-            if not items:
-                continue
-            L.append(f"\n── Section {sec} ({SECTION_NAMES[sec]}) ──")
-            for f in items:
-                _report_finding(L, f)
-
-    # ── Empty sections ──
-    if checked_sections is not None:
-        empty = get_empty_sections(findings, alerts, checked_sections)
-        if empty:
-            L.append("")
-            L.append(bar)
-            L.append("SECTIONS WITH NO FINDINGS")
-            L.append(bar)
-            for s in empty:
-                L.append(f"  · Section {s} — {SECTION_NAMES[s]}: no findings")
-            L.append("")
 
     Path(path).write_text("\n".join(L), encoding="utf-8")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# CONSOLE SUMMARY
+# CONSOLE: SECTION SUMMARY  (the "summary of the txt")
 # ═══════════════════════════════════════════════════════════════════════════
+
+def _section_notes(sec_findings: list[Finding]) -> str:
+    """Build a compact note from LOW/INFO findings, e.g. '89 URLs · 5 IPs · 12 emails'."""
+    notes = []
+    for f in sec_findings:
+        if f.severity not in ("LOW", "INFO") or not f.detail:
+            continue
+        m = re.match(r"^(\d+)", f.detail)
+        if not m:
+            continue
+        label = SHORT_LABEL.get(f.title)
+        if label is None and f.title.startswith("SDK detected: "):
+            label = "SDK"
+        elif label is None:
+            label = f.title[:18]
+        notes.append(f"{m.group(1)} {label}")
+    return " · ".join(notes[:4])
+
+
+def show_section_summary(findings, alerts, checked_sections):
+    if not checked_sections:
+        return
+    table = Table(title="[bold]Section Summary[/]  [dim](summary of the report)[/]",
+                  box=SIMPLE, title_justify="left")
+    table.add_column("Sec", style="cyan", width=3)
+    table.add_column("Section", style="white", no_wrap=True)
+    table.add_column("C", style="bright_red", justify="right", width=2)
+    table.add_column("H", style="red", justify="right", width=2)
+    table.add_column("M", style="yellow", justify="right", width=2)
+    table.add_column("L", style="blue", justify="right", width=2)
+    table.add_column("I", style="dim", justify="right", width=2)
+    table.add_column("Notes", style="white")
+
+    for sec in "ABCDEFGHIJKR":
+        if sec not in checked_sections:
+            continue
+        if sec == "R":
+            if alerts:
+                table.add_row("R", SECTION_NAMES[sec], "—", "—", "—", "—", "—",
+                              f"[bold red]{len(alerts)} alert(s)[/]")
+            else:
+                table.add_row("R", SECTION_NAMES[sec], "—", "—", "—", "—", "—",
+                              "[dim]not found[/]")
+            continue
+        sec_findings = [f for f in findings if f.section == sec]
+        if not sec_findings:
+            table.add_row(sec, SECTION_NAMES[sec], "—", "—", "—", "—", "—",
+                          "[dim]not found[/]")
+            continue
+        sc = Counter(f.severity for f in sec_findings)
+        notes = _section_notes(sec_findings)
+        table.add_row(
+            sec, SECTION_NAMES[sec],
+            str(sc["CRITICAL"]) if sc.get("CRITICAL") else "—",
+            str(sc["HIGH"]) if sc.get("HIGH") else "—",
+            str(sc["MEDIUM"]) if sc.get("MEDIUM") else "—",
+            str(sc["LOW"]) if sc.get("LOW") else "—",
+            str(sc["INFO"]) if sc.get("INFO") else "—",
+            notes or "—",
+        )
+    console.print(table)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CONSOLE: FINDING PANELS
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _sev_color(sev: str) -> str:
+    return {"CRITICAL": "bright_red", "HIGH": "red",
+            "MEDIUM": "yellow", "LOW": "blue", "INFO": "dim"}.get(sev, "white")
+
 
 def _fmt_console_list(findings: list[Finding]) -> str:
     lines = []
@@ -1229,16 +1247,6 @@ def _fmt_console_list(findings: list[Finding]) -> str:
         if f.evidence:
             lines.append(f"            [dim]{_trunc(f.evidence, 70)}[/]")
     return "\n".join(lines)
-
-
-def _sev_color(sev: str) -> str:
-    return {
-        "CRITICAL": "bright_red",
-        "HIGH":     "red",
-        "MEDIUM":   "yellow",
-        "LOW":      "blue",
-        "INFO":     "dim",
-    }.get(sev, "white")
 
 
 def show_summary(package, findings, alerts, checked_sections=None):
@@ -1258,6 +1266,10 @@ def show_summary(package, findings, alerts, checked_sections=None):
     t.add_row("Runtime alerts", str(len(alerts)))
     console.print(t)
 
+    # Section summary
+    show_section_summary(findings, alerts, checked_sections)
+
+    # CRITICAL + HIGH
     hot = sorted([f for f in findings if f.severity in ("CRITICAL", "HIGH")],
                  key=lambda x: (SEVERITY_ORDER[x.severity], x.title))
     if hot:
@@ -1267,6 +1279,7 @@ def show_summary(package, findings, alerts, checked_sections=None):
             border_style="red", box=ROUNDED, padding=(0, 1)
         ))
 
+    # MEDIUM
     med = sorted([f for f in findings if f.severity == "MEDIUM"],
                  key=lambda x: (x.section, x.title))
     if med:
@@ -1279,20 +1292,8 @@ def show_summary(package, findings, alerts, checked_sections=None):
     low = [f for f in findings if f.severity in ("LOW", "INFO")]
     if low:
         console.print(
-            f"[dim]… plus {len(low)} LOW / INFO finding(s) — "
-            f"see the report file for details[/]"
+            f"[dim]… plus {len(low)} LOW / INFO finding(s) — full detail in the report file[/]"
         )
-
-    # ── Not-found sections (CLI) ──
-    if checked_sections is not None:
-        empty = get_empty_sections(findings, alerts, checked_sections)
-        if empty:
-            console.print("\n[bold]Sections with no findings:[/]")
-            for s in empty:
-                console.print(
-                    f"  [dim]· Section {s} — {SECTION_NAMES[s]} "
-                    f"[not found][/]"
-                )
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1308,8 +1309,7 @@ def main():
     ap.add_argument("--apk", help="Path to APK (enables static analysis)")
     ap.add_argument("--package", help="Package name (required for --run)")
     ap.add_argument("--serial", help="adb device serial (if multiple)")
-    ap.add_argument("--run", action="store_true",
-                    help="Enable runtime logcat monitoring")
+    ap.add_argument("--run", action="store_true", help="Enable runtime logcat monitoring")
     ap.add_argument("--watch", type=int, default=0,
                     help="Seconds to monitor logs (0 = until Ctrl+C)")
     ap.add_argument("--report", help="Write report to this file")
@@ -1321,19 +1321,17 @@ def main():
     findings: list[Finding] = []
     checked_sections: list[str] = []
 
-    # ── STATIC ANALYSIS ─────────────────────────────────────────────────
+    # ── STATIC ──────────────────────────────────────────────────────────
     if args.apk:
         if not os.path.isfile(args.apk):
             console.print(f"[red]APK not found: {args.apk}[/]")
             sys.exit(1)
-
         try:
             apk = zipfile.ZipFile(args.apk)
         except zipfile.BadZipFile:
             console.print("[red]Not a valid APK (zip) file[/]")
             sys.exit(1)
 
-        # Mark A-K as checked (even if nothing is found)
         checked_sections.extend(list("ABCDEFGHIJK"))
 
         with console.status("[cyan]Parsing manifest…[/]", spinner="dots"):
@@ -1362,7 +1360,7 @@ def main():
 
         apk.close()
 
-    # ── RUNTIME MONITOR ─────────────────────────────────────────────────
+    # ── RUNTIME ─────────────────────────────────────────────────────────
     alerts = []
     if args.run:
         if not args.package:
@@ -1371,14 +1369,11 @@ def main():
         if not which("adb"):
             console.print("[red]adb not found in PATH[/]")
             sys.exit(1)
-
         checked_sections.append("R")
 
         def on_alert(a):
-            console.print(
-                f"[bold red]⚠ {a['type']}[/] → "
-                f"[yellow]{a['masked']}[/] [dim]({a['time']})[/]"
-            )
+            console.print(f"[bold red]⚠ {a['type']}[/] → "
+                          f"[yellow]{a['masked']}[/] [dim]({a['time']})[/]")
             console.print(f"[dim]   {a['line']}[/]")
 
         alerts = monitor_logcat(args.serial, args.package,
